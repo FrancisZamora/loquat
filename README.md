@@ -18,12 +18,15 @@ Loquat works with Claude, ChatGPT and Gemini through an optional Chrome extensio
 
 ## Install on Apple silicon Macs
 
+Review the [formula](https://github.com/FrancisZamora/homebrew-loquat/blob/main/Formula/loquat.rb) before trusting it. Skip the first line if your Homebrew version has no `trust` command.
+
 ```sh
-brew install FrancisZamora/loquat/loquat
+brew trust --formula franciszamora/loquat/loquat
+brew install franciszamora/loquat/loquat
 loquat
 ```
 
-To use the short name, run `brew tap FrancisZamora/loquat` once, then `brew install loquat`. The [Homebrew tap](https://github.com/FrancisZamora/homebrew-loquat) includes the CLI and unpacked extension. If Homebrew asks you to trust the tap, review the formula first.
+To use the short name, run `brew tap franciszamora/loquat` once, then `brew install loquat`. The [Homebrew tap](https://github.com/FrancisZamora/homebrew-loquat) includes the CLI and unpacked extension.
 
 ## Make your first backup
 
