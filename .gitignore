@@ -10,3 +10,5 @@ __pycache__/
 *.lq
 
 .venv/
+
+node_modules/

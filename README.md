@@ -1,5 +1,7 @@
 # Loquat
 
+[![CI](https://github.com/FrancisZamora/loquat/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FrancisZamora/loquat/actions/workflows/ci.yml)
+
 ```text
    ▄▄▄▄▄    ▄█▀
     ▀████▄ ██        ██                                   ██
@@ -77,13 +79,16 @@ Loquat uses golden loquat `#F5A623` in truecolor terminals. For Apple Terminal a
 
 If automatic detection is wrong, try `LOQUAT_COLOR=256 loquat` or `LOQUAT_COLOR=truecolor loquat`. For a basic palette use `LOQUAT_COLOR=ansi loquat`. Use `NO_COLOR=1 loquat` for monochrome. To persist a choice, set the variable in your shell startup file. NO_COLOR takes priority.
 
-## Optional private Homebrew tap
+<details>
+<summary>Build a private Homebrew tap</summary>
 
 Run `./install-local.sh` from the unpacked source directory on a Mac with Homebrew, Python 3 and Git. The installer builds a local source archive and a file-backed Git tap under ~/.local/share/loquat, registers loquat/local and runs `brew install loquat`. No repository is published. Keep that directory for reinstalls. The installer downloads binary dependencies from PyPI and builds a private Python 3.13 environment in the formula. You can also use `python3 loquat.py` in place of `loquat` with cryptography installed in your Python environment.
 
+</details>
+
 ## Encryption and recovery
 
-New vaults encrypt compressed data blocks and snapshot manifests with AES-256-GCM. File paths are inside those manifests. An independent key derived with HKDF protects the deduplication index. Loquat still exposes database size, repeated blocks, timestamps, scan statistics and checkpoint counts. It does not detect deletion or rollback of the entire database.
+Loquat encrypts compressed data blocks and snapshot manifests with AES-256-GCM. File paths are inside those manifests. An independent key derived with HKDF protects the deduplication index. Loquat still exposes database size, repeated blocks, timestamps, scan statistics and checkpoint counts. It does not detect deletion or rollback of the entire database.
 
 On macOS each vault gets a random key in the login Keychain. On Linux the key is a private file in ~/.config/loquat/keys. Setting LOQUAT_KEY_DIR explicitly selects a separate private file directory, including on macOS. Use that override consistently across all processes or leave it unset. Never store keys with the archive. These protections cannot stop a process with access to the unlocked user's key or a compromised browser profile.
 
@@ -97,13 +102,6 @@ loquat verify
 ```
 
 Recovery checks the vault identity and key before installation. It refuses to replace an existing key. The CLI never asks for a passphrase in a command argument.
-
-### Upgrading from 0.3
-
-1. Pause browser capture and let pending saves drain. Stop running dashboards and old schedules before switching versions. Copy the idle database to protected storage.
-2. Run `loquat encrypt` to convert an existing database in place. Allow extra disk space for the conversion. Loquat validates the old block hashes and reindexes each checkpoint in a single transaction. A failed conversion rolls back. Older Loquat versions cannot read the result. Use a copy for Kiwi Relay archives.
-3. Verify the database, save a recovery key and run `loquat browser install` again. Reload the updated extension and refresh the provider tabs. Reinstall the hourly job if used. Replacing an extension can remove its pending queue.
-4. The extension encrypts queued captures and in-progress history paths with a separate non-extractable Web Crypto key in IndexedDB. It upgrades legacy pending records in the same extension profile on startup. This browser key is independent of the vault key. Keep the profile until the queue drains.
 
 Encryption does not erase earlier disk snapshots, logs, old database copies, original agent logs, inbox files or previously exported text. Keep full-disk encryption enabled. Restores, ordinary exports and provider handoff files are **plaintext**. Protect them accordingly.
 
@@ -143,7 +141,7 @@ loquat status
 loquat run
 ```
 
-Open chrome://extensions in your regular browser profile, enable Developer mode and choose **Load unpacked**. Pick the extension directory printed by browser install. Use one profile. Disable an older Kiwi Relay extension with the same ID first. For Chromium use `loquat browser install --browser chromium`. Sign in to the providers you want. The popup switches enable or pause each provider. The extension runs only on claude.ai, chatgpt.com and gemini.google.com, outside incognito.
+Open chrome://extensions in your regular browser profile, enable Developer mode and choose **Load unpacked**. Pick the extension directory printed by browser install. Use one profile. For Chromium use `loquat browser install --browser chromium`. Sign in to the providers you want. The popup switches enable or pause each provider. The extension runs only on claude.ai, chatgpt.com and gemini.google.com, outside incognito.
 
 - **backup** captures local files immediately and queues a history scan. Keep Chrome running. The extension checks the local native host every minute. You can also use **Scan existing history** in the popup. Repeated requests reuse an active job. Use **backup --local-only** for agent files alone.
 - **run** starts with a backup and refreshes the terminal dashboard. Press b to back up, v to verify or q to exit. The local interval defaults to 300 seconds. Change it with `loquat run --interval 900`. Automatic browser rescans run daily. Use --local-only to skip browser requests. Quitting leaves the queued browser job intact.
@@ -219,11 +217,24 @@ loquat export ~/loquat-migration --source browser --target chatgpt
 loquat export ~/loquat-agent --source codex --target gemini
 ```
 
-Use a new output directory. Omit --id for the latest snapshot. Omit --source to include all sources. Browser originals are text transcripts in JSON and memory Markdown. Export produces individual Markdown files, records.jsonl and a README with transfer instructions and skipped file notices. Review selected files before sharing. Importing context does not recreate provider accounts. To read earlier Kiwi Relay checkpoints, run `loquat --vault /path/to/copy encrypt` on a private copy of the old vault first. Use the same --vault option before restore or export. The default Loquat vault is ~/.loquat.
+Use a new output directory. Omit --id for the latest snapshot. Omit --source to include all sources. Browser originals are text transcripts in JSON and memory Markdown. Export produces individual Markdown files, records.jsonl and a README with transfer instructions and skipped file notices. Review selected files before sharing. Importing context does not recreate provider accounts.
+
+If Loquat reports **Legacy database**, follow the [vault upgrade guide](docs/legacy-vaults.md).
 
 ## Tests
 
-From the source checkout, run `.venv/bin/python -m unittest -v`. With playwright-core and its matching Chrome for Testing installed, run `node browser_test.cjs`. Browser tests use synthetic pages in a temporary profile and mock native acknowledgements. The bridge and recovery tests use temporary homes. These tests do not establish compatibility with every live signed-in layout.
+[CI](https://github.com/FrancisZamora/loquat/actions/workflows/ci.yml) checks the CLI on Linux and macOS and tests the extension in Chromium with synthetic provider pages. No provider account is required. Live site layouts may differ.
+
+From the [source checkout](#run-from-source), run the Python suite first. The browser test also requires Node.js and npm.
+
+```sh
+source .venv/bin/activate
+python -m unittest discover -v
+
+npm install --no-save --ignore-scripts playwright-core@1.66.1
+./node_modules/.bin/playwright-core install chromium
+node browser_test.cjs
+```
 
 ## Contributing
 
