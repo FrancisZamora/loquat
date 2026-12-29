@@ -717,10 +717,57 @@ def body(value):
     return ""
 
 
+def moment(item):
+    """Return a record's time as a sortable UTC string, or None."""
+    for field in ("timestamp", "created_at", "create_time", "createTime"):
+        value = item.get(field)
+        try:
+            if isinstance(value, str):
+                stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if not stamp.tzinfo:
+                    stamp = stamp.replace(tzinfo=dt.timezone.utc)
+            elif isinstance(value, (int, float)) and value > 0:
+                stamp = dt.datetime.fromtimestamp(
+                    value / 1000 if value > 1e11 else value, dt.timezone.utc
+                )
+            else:
+                continue
+            return stamp.astimezone(dt.timezone.utc).isoformat(timespec="seconds")
+        except (ValueError, OverflowError, OSError):
+            continue
+    return None
+
+
+def session_details(item, info):
+    """Collect the folder, title and stop reason that agents log beside messages."""
+    payload = item.get("payload")
+    payload = payload if isinstance(payload, dict) else {}
+    kind = item.get("type")
+    if kind == "session_meta":
+        info["thread"] = payload.get("id")
+        info["cwd"] = payload.get("cwd")
+        source = payload.get("source")
+        if isinstance(source, dict) and "subagent" in source:
+            info["subagent"] = True
+    elif kind == "event_msg" and payload.get("type") == "task_started":
+        info.pop("stopped", None)
+    elif kind == "event_msg" and payload.get("type") == "task_complete":
+        error = payload.get("error")
+        if isinstance(error, dict) and error.get("message"):
+            info["stopped"] = str(error["message"])
+    elif kind == "custom-title" and item.get("customTitle"):
+        info["title"] = str(item["customTitle"])
+    elif kind == "ai-title" and item.get("aiTitle"):
+        info.setdefault("title", str(item["aiTitle"]))
+    elif isinstance(item.get("cwd"), str):
+        info["cwd"] = item["cwd"]
+
+
 def messages(items):
     for item in items:
         if not isinstance(item, dict):
             continue
+        at = moment(item)
         if item.get("isMeta") or item.get("isCompactSummary"):
             continue
         kind = item.get("type")
@@ -737,6 +784,7 @@ def messages(items):
             continue
         elif isinstance(item.get("message"), dict):
             item = item["message"]
+            at = at or moment(item)
         if item.get("channel") in ("analysis", "reasoning") or item.get(
             "recipient"
         ) not in (None, "all"):
@@ -774,7 +822,7 @@ def messages(items):
             ):
                 continue
             if text.strip():
-                yield {"role": role, "text": text}
+                yield {"role": role, "text": text, **({"at": at} if at else {})}
 
 
 def active_branch(chat):
@@ -793,7 +841,7 @@ def active_branch(chat):
     return chain[::-1]
 
 
-def parse(name, data, notes):
+def parse(name, data, notes, info=None):
     path = Path(name)
     ext = path.suffix.lower()
     if ext == ".zip":
@@ -832,6 +880,8 @@ def parse(name, data, notes):
             for i, line in enumerate(io.StringIO(raw), 1):
                 try:
                     obj = json.loads(line)
+                    if info is not None and isinstance(obj, dict):
+                        session_details(obj, info)
                     if isinstance(obj, dict) and obj.get("type") == "event_msg":
                         payload = obj.get("payload") or {}
                         role = {
@@ -840,7 +890,11 @@ def parse(name, data, notes):
                         }.get(payload.get("type"))
                         if role:
                             events.append(
-                                {"role": role, "text": payload.get("message")}
+                                {
+                                    "role": role,
+                                    "text": payload.get("message"),
+                                    "timestamp": obj.get("timestamp"),
+                                }
                             )
                     yield obj
                 except json.JSONDecodeError:
@@ -1092,14 +1146,32 @@ CHAT_SOURCES = ("chatgpt", *AGENTS, "browser", "inbox")
 FOLDERS = (".claude", ".gemini", ".chatgpt", ".codex", ".pi", ".copilot")
 
 
-def chat_rows(name, provider, data, sid, query=None):
+def one_line(text):
+    """Flatten a message for a list, without the wrapper Codex adds to attachments."""
+    text = re.split(r"## My request[^\n]*:", text)[-1]
+    return " ".join(clean_note(text).split())
+
+
+def typed(message):
+    """Tell a message from text that agents insert under the same role."""
+    return not message["text"].startswith(("<", "Base directory for this skill:"))
+
+
+def chat_rows(name, provider, data, sid, query=None, subagents=True):
     notices = []
+    info = {}
+    if "subagents" in Path(name).parts:
+        info["subagent"] = True
+        if not subagents:
+            return
     try:
-        for index, (kind, chat) in enumerate(parse(name, data, notices)):
+        for index, (kind, chat) in enumerate(parse(name, data, notices, info)):
             if kind != "chat":
                 continue
+            if info.get("subagent") and not subagents:
+                return
             turns = chat["messages"]
-            title = " ".join(clean_note(str(chat["title"])).split())
+            title = one_line(str(info.get("title") or chat["title"]))
             if title.lower() in (
                 "",
                 "claude",
@@ -1110,9 +1182,9 @@ def chat_rows(name, provider, data, sid, query=None):
             ):
                 title = next(
                     (
-                        " ".join(clean_note(m["text"]).split())[:90]
+                        one_line(m["text"])[:90]
                         for m in turns
-                        if m["role"] == "user"
+                        if m["role"] == "user" and typed(m)
                     ),
                     "Untitled",
                 )
@@ -1128,16 +1200,21 @@ def chat_rows(name, provider, data, sid, query=None):
                 and Path(name).suffix.lower() != ".jsonl"
             ):
                 # A reordered multi-chat export must never silently select another chat.
+                # Times stay out of the hash so IDs match those from older versions.
+                stable = dict(
+                    title=chat["title"],
+                    messages=[dict(role=m["role"], text=m["text"]) for m in turns],
+                )
                 identity += (
                     "#"
                     + hashlib.sha256(
-                        json.dumps(chat, sort_keys=True).encode()
+                        json.dumps(stable, sort_keys=True).encode()
                     ).hexdigest()
                 )
             elif index:
                 identity += f"#{index}"
             key = hashlib.sha256(identity.encode()).hexdigest()[:10]
-            yield key, provider, title, turns, sid
+            yield key, provider, title, turns, sid, dict(info, file=name)
     except (
         ValueError,
         TypeError,
@@ -1154,7 +1231,7 @@ def chat_rows(name, provider, data, sid, query=None):
         )
 
 
-def saved_chats(db, sid=None, provider=None, query=None, keys=()):
+def saved_chats(db, sid=None, provider=None, query=None, keys=(), subagents=False):
     sid, files = snapshot(db, sid)
     for name, blocks in sorted(files.items(), reverse=True):
         path = Path(name)
@@ -1178,47 +1255,433 @@ def saved_chats(db, sid=None, provider=None, query=None, keys=()):
         if len(blocks) > 512:
             print(f"Skipped oversized file {clean_note(name)}", file=sys.stderr)
             continue
-        for row in chat_rows(name, source, b"".join(chunks(db, blocks)), sid, query):
+        for row in chat_rows(
+            name,
+            source,
+            b"".join(chunks(db, blocks)),
+            sid,
+            query,
+            subagents or bool(keys),
+        ):
             if not keys or row[0].startswith(tuple(keys)):
                 yield row
 
 
 def print_chat(row):
-    key, provider, title, turns, sid = row
+    key, provider, title, turns, sid, _ = row
     origin = f"checkpoint #{sid}" if sid else "live local file"
     print(f"{provider}  •  {origin}  •  {key}  •  {title}")
     for message in turns:
         print(
             "\n"
             + gold("You" if message["role"] == "user" else "Assistant")
+            + (f"  {clock(message['at'])}" if message.get("at") else "")
             + "\n"
             + clean_note(message["text"])
         )
 
 
-def live_chat(which):
-    thread = os.getenv("CODEX_THREAD_ID", "")
-    if which == "current" and not thread:
-        raise ValueError(
-            "No Codex thread ID in this shell. Use loquat chat latest for the most recently modified Codex log."
+def clock(stamp, *, exact=False):
+    """Format a UTC string as local time, such as Today 6:31 PM."""
+    local = dt.datetime.fromisoformat(stamp).astimezone()
+    today = dt.datetime.now().astimezone().date()
+    days = None if exact else (today - local.date()).days
+    day = {0: "Today", 1: "Yesterday"}.get(days) or f"{local:%b} {local.day}"
+    if exact or local.year != today.year:
+        day += f", {local.year}"
+    return f"{day} {local.hour % 12 or 12}:{local:%M %p}"
+
+
+def said(row):
+    """Return the time of a chat's last message, or an empty string."""
+    return max((m["at"] for m in row[3] if m.get("at")), default="")
+
+
+def capture_times(db, sid, names):
+    """Find when the current version of each untimed file entered the vault."""
+    found = {}
+    if not names:
+        return found
+    sid, current = snapshot(db, sid)
+    waiting = set(names) & current.keys()
+    for number, stamp, blob in db.execute(
+        "SELECT id,created,manifest FROM snapshots WHERE id<=? ORDER BY id DESC", (sid,)
+    ):
+        files = read_manifest(db, number, blob)
+        waiting = {n for n in waiting if files.get(n) == current[n]}
+        if not waiting:
+            break
+        found.update(dict.fromkeys(waiting, stamp))
+    return found
+
+
+def print_card(row, label, captured=None):
+    """Show enough of a chat to recognize it: when, where and the last words."""
+    _, provider, title, turns, _, info = row
+    width = max(40, shutil.get_terminal_size().columns)
+    when = said(row)
+    when = (
+        clock(when) if when else f"saved {clock(captured)}" if captured else "undated"
+    )
+    folder = info.get("cwd") or ""
+    if folder:
+        with contextlib.suppress(ValueError):
+            folder = "~/" + Path(folder).relative_to(HOME).as_posix()
+    line = "  ".join(
+        x
+        for x in (
+            when,
+            provider,
+            f"{len(turns)} message" + "s" * (len(turns) != 1),
+            clean_note(folder),
         )
-    paths = (
-        p
-        for p in (HOME / ".codex/sessions").rglob("*.jsonl")
-        if p.is_file()
-        and p.resolve() == p
-        and (which == "latest" or p.stem.endswith(thread))
+        if x
     )
-    path = max(paths, key=lambda p: p.stat().st_mtime_ns, default=None)
-    if not path:
-        raise ValueError("No matching local Codex session found.")
-    row = next(
-        chat_rows(path.relative_to(HOME).as_posix(), "codex", path.read_bytes(), None),
-        None,
-    )
-    if not row:
-        raise ValueError("No visible messages found.")
+    print(gold(str(label)) + "  " + line)
+
+    def detail(name, text):
+        text = f"    {name:<6}{text}"
+        print(text if len(text) < width else text[: width - 2] + "…")
+
+    detail("Chat", title)
+    for name, role in (("You", "user"), ("Agent", "assistant")):
+        text = next(
+            (
+                one_line(m["text"])
+                for m in reversed(turns)
+                if m["role"] == role and typed(m)
+            ),
+            "",
+        )
+        if text:
+            detail(name, text)
+    if info.get("stopped"):
+        detail("Ended", one_line(info["stopped"]))
+
+
+def live_rows(provider=None, query=None, key=None, limit=10):
+    """Read recent chats straight from local agent folders, without a backup."""
+    files = []
+    for name, path in sources(HOME, DEFAULT):
+        source = Path(name).parts[0].lstrip(".")
+        if (
+            source in AGENTS
+            and provider in (None, source)
+            and path.suffix in (".json", ".jsonl")
+            and "subagents" not in path.parts
+            and (not key or hashlib.sha256(name.encode()).hexdigest().startswith(key))
+        ):
+            with contextlib.suppress(OSError):
+                files.append((path.stat().st_mtime_ns, name, source, path))
+    titles = {}
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        for line in (HOME / ".codex/session_index.jsonl").open(encoding="utf8"):
+            entry = json.loads(line)
+            titles[entry["id"]] = entry["thread_name"]
+    rows = []
+    for _, name, source, path in sorted(files, reverse=True):
+        # File times can run ahead of the last message, so read a few extra.
+        if len(rows) >= limit + 5:
+            break
+        with contextlib.suppress(OSError):
+            for row in chat_rows(
+                name, source, path.read_bytes(), None, query, subagents=False
+            ):
+                title = titles.get(row[5].get("thread"))
+                if title:
+                    row = (*row[:2], one_line(str(title)), *row[3:])
+                rows.append(row)
+    return sorted(rows, key=said, reverse=True)[:limit]
+
+
+def live_chat(which, provider=None):
+    if which == "latest":
+        row = next(iter(live_rows(provider, limit=1)), None)
+        if not row:
+            raise ValueError("No matching local agent chat found.")
+    else:
+        thread = os.getenv("CODEX_THREAD_ID", "")
+        if not thread:
+            raise ValueError(
+                "No Codex thread ID in this shell. Use loquat chat latest for the newest agent chat."
+            )
+        path = next(
+            (
+                p
+                for p in (HOME / ".codex/sessions").rglob("*.jsonl")
+                if p.is_file() and p.resolve() == p and p.stem.endswith(thread)
+            ),
+            None,
+        )
+        if not path:
+            raise ValueError("No matching local Codex session found.")
+        name = path.relative_to(HOME).as_posix()
+        row = next(chat_rows(name, "codex", path.read_bytes(), None), None)
+        if not row:
+            raise ValueError("No visible messages found.")
+    print_card(row, row[0])
+    print()
     print_chat(row)
+
+
+def shown(value):
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+
+def codex_step(item):
+    """Describe one completed Codex item as (kind, text, output)."""
+    kind = item.get("type")
+    if kind in ("UserMessage", "AgentMessage"):
+        text = "\n".join(
+            x["text"]
+            for x in item.get("content") or []
+            if isinstance(x, dict) and isinstance(x.get("text"), str)
+        )
+        return "user" if kind == "UserMessage" else "assistant", text, ""
+    if kind == "CommandExecution":
+        command = item.get("command") or ""
+        if isinstance(command, list):
+            wrapped = len(command) == 3 and command[1] in ("-c", "-lc")
+            command = command[2] if wrapped else shlex.join(map(str, command))
+        code = item.get("exit_code")
+        return (
+            "tool",
+            command + (f"\n# exit code {code}" if code else ""),
+            shown(item.get("aggregated_output") or ""),
+        )
+    if kind == "FileChange":
+        return "tool", "Changed files", shown(item.get("changes") or "")
+    if kind == "McpToolCall":
+        result = item.get("result")
+        content = result.get("content") if isinstance(result, dict) else result
+        return (
+            "tool",
+            f"{item.get('server')}.{item.get('tool')} {shown(item.get('arguments') or '')}",
+            body(content) or shown(item.get("error") or ""),
+        )
+    if kind == "Extension":
+        return "tool", f"{item.get('kind')} {item.get('query') or ''}", ""
+    return None
+
+
+def timeline(data, turns):
+    """List a session's messages and tool activity in order as (at, kind, text, output)."""
+    steps = []
+    calls = {}
+    records = []
+    for line in io.StringIO(data.decode("utf-8-sig", "replace")):
+        with contextlib.suppress(json.JSONDecodeError):
+            record = json.loads(line)
+            if isinstance(record, dict):
+                records.append(record)
+
+    def payload(record):
+        value = record.get("payload")
+        return value if isinstance(value, dict) else {}
+
+    itemized = any(
+        payload(r).get("type") == "item_completed"
+        and isinstance(payload(r).get("item"), dict)
+        and payload(r)["item"].get("type") == "UserMessage"
+        for r in records
+    )
+    talk = False
+    for record in records:
+        at = moment(record)
+        entry = payload(record)
+        kind = entry.get("type")
+        step = None
+        if (
+            kind == "item_completed"
+            and itemized
+            and isinstance(entry.get("item"), dict)
+        ):
+            step = codex_step(entry["item"])
+        elif record.get("type") == "response_item":
+            if kind == "message" and not itemized:
+                turn = next(messages([record]), None)
+                step = turn and (turn["role"], turn["text"], "")
+            elif kind == "function_call" and not itemized and entry.get("arguments"):
+                calls[entry.get("call_id")] = len(steps)
+                step = "tool", f"{entry.get('name')} {shown(entry['arguments'])}", ""
+            elif kind in ("function_call_output", "custom_tool_call_output"):
+                output = entry.get("output") or ""
+                output = body(output) if isinstance(output, list) else shown(output)
+                if entry.get("call_id") in calls:
+                    steps[calls[entry["call_id"]]][3] = output
+                elif itemized and output.startswith("Script failed"):
+                    # Calls rejected before running have no completed item.
+                    step = "tool", "Tool call failed", output
+        elif isinstance(record.get("message"), dict):
+            turn = next(messages([record]), None)
+            if turn:
+                steps.append([at, turn["role"], turn["text"], ""])
+                talk = True
+            content = record["message"].get("content")
+            for part in content if isinstance(content, list) else ():
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "tool_use":
+                    calls[part.get("id")] = len(steps)
+                    text = f"{part.get('name')} {shown(part.get('input') or '')}"
+                    steps.append([at, "tool", text, ""])
+                elif part.get("type") == "tool_result":
+                    if part.get("tool_use_id") in calls:
+                        steps[calls[part["tool_use_id"]]][3] = body(part.get("content"))
+        if step and (step[1].strip() or step[2].strip()):
+            steps.append([at, *step])
+            talk = talk or step[0] != "tool"
+    if not talk:
+        return [[m.get("at"), m["role"], m["text"], ""] for m in turns]
+    return steps
+
+
+def fenced(text, limit):
+    text = clean_note(text)
+    if len(text) > limit:
+        cut = len(text) - limit
+        text = (
+            text[: limit // 3]
+            + f"\n[… {cut} characters omitted …]\n"
+            + text[-(limit - limit // 3) :]
+        )
+    ticks = "`" * max(3, 1 + max(map(len, re.findall("`+", text)), default=0))
+    return f"{ticks}text\n{text}\n{ticks}"
+
+
+LAUNCH = {"claude": "Claude Code", "codex": "Codex"}
+
+
+def write_handoff(root, row, steps, original):
+    key, provider, title, _, _, info = row
+    folder = root / "handoffs" / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{provider}-{key}"
+    folder.mkdir(parents=True, exist_ok=False)
+
+    def heading(at, name):
+        return f"### {name}" + (f" · {clock(at, exact=True)}" if at else "")
+
+    tools = [s for s in steps if s[1] == "tool"]
+    talk = [s for s in steps if s[1] != "tool"]
+    last = {s[1]: s for s in talk}
+    facts = [
+        f"- Project folder: {info.get('cwd') or 'not recorded'}",
+        f"- Last message: {clock(said(row), exact=True) if said(row) else 'not recorded'}",
+        f"- Contents: {len(talk)} messages, {len(tools)} tool calls",
+    ]
+    if tools:
+        facts.append("- Every tool call with its output: activity.md in this folder")
+    if original:
+        facts.append(f"- Original log: {original}")
+    if info.get("stopped"):
+        facts.append(f"- Ended with: {one_line(info['stopped'])}")
+    out = [
+        f"# {title}",
+        f"Moved from {provider.capitalize()} by Loquat. This is a record of an earlier conversation.",
+        "\n".join(facts),
+        "## Where it stopped",
+    ]
+    for role, name in (("user", "Last request"), ("assistant", "Last reply")):
+        if role in last:
+            out.append(f"{heading(last[role][0], name)}\n\n{clean_note(last[role][2])}")
+    if tools:
+        out.append("### Last tool calls")
+        for at, _, text, output in tools[-8:]:
+            out.append(fenced(f"$ {text}\n{output}", 1500))
+    out.append("## Full conversation")
+    for at, role, text, _ in talk:
+        name = "You" if role == "user" else provider.capitalize()
+        out.append(f"{heading(at, name)}\n\n{clean_note(text)}")
+    (folder / "HANDOFF.md").write_text("\n\n".join(out) + "\n", encoding="utf8")
+    if tools:
+        out = [f"# Tool activity: {title}"]
+        for at, _, text, output in tools:
+            out.append(heading(at, "Tool call") + "\n\n" + fenced(text, 6000))
+            if output.strip():
+                out.append(fenced(output, 6000))
+        (folder / "activity.md").write_text("\n\n".join(out) + "\n", encoding="utf8")
+    return folder, len(talk), len(tools)
+
+
+def handoff_parser(commands):
+    h = commands.add_parser(
+        "handoff", help="Continue a chat in another agent when one runs out of usage"
+    )
+    h.add_argument(
+        "key", nargs="?", help="Chat ID, or latest. Omit to pick from recent chats"
+    )
+    h.add_argument("--source", "--from", choices=AGENTS)
+    h.add_argument("--target", "--to", choices=LAUNCH)
+    h.add_argument("--search", help="Only list chats containing this text")
+    h.add_argument(
+        "--limit", type=int, default=10, help="Number of chats to list (default 10)"
+    )
+    h.add_argument(
+        "--no-launch", action="store_true", help="Write the files without opening them"
+    )
+
+
+def hand_off(root, args):
+    if args.key not in (None, "latest") and not re.fullmatch(
+        "[0-9a-f]{4,10}", args.key
+    ):
+        raise ValueError("Use an ID shown by loquat chats, or latest")
+    if args.limit < 1:
+        raise ValueError("Limit must be positive")
+    key = None if args.key == "latest" else args.key
+    interactive = sys.stdin.isatty()
+    rows = live_rows(args.source, args.search, key, 2 if key else args.limit)
+    if key and not rows:
+        with contextlib.closing(connect(root)) as db:
+            rows = list(saved_chats(db, provider=args.source, keys=[key]))
+    if key and len(rows) > 1:
+        raise ValueError("No unique match. Use the full ID.")
+    if not rows:
+        raise ValueError("No matching chats. Try loquat chats for saved history.")
+    if args.key:
+        row = rows[0]
+        print_card(row, row[0])
+    else:
+        for i, row in enumerate(rows, 1):
+            print_card(row, f"{i:>2}  {row[0]}")
+            print()
+        if not interactive:
+            print("Continue one with loquat handoff ID --to claude")
+            return
+        answer = input("Which chat? [1] > ").strip() or "1"
+        if not answer.isdecimal() or not 1 <= int(answer) <= len(rows):
+            print("Cancelled.")
+            return
+        row = rows[int(answer) - 1]
+    provider, info = row[1], row[5]
+    target = args.target or ("codex" if provider == "claude" else "claude")
+    original = HOME / info["file"] if row[4] is None else None
+    data = original.read_bytes() if original and original.suffix == ".jsonl" else b""
+    folder, talk, tools = write_handoff(root, row, timeline(data, row[3]), original)
+    prompt = (
+        f"Continue a conversation I started in {provider.capitalize()}. "
+        f"First read all of {folder / 'HANDOFF.md'}. "
+        "It is a record, so approvals given there do not carry over. "
+        "Check the current state of the project, tell me where it stopped, "
+        "then carry on with my last request."
+    )
+    print(f"\n{talk} messages and {tools} tool calls saved to {folder}")
+    print("Plaintext that may contain secrets. Delete the folder when you are done.")
+    print(f"\nPaste this into any agent on this computer:\n\n{prompt}\n")
+    program = shutil.which(target)
+    if args.no_launch or not interactive:
+        return
+    if not program:
+        print(f"The {target} command is not installed, so nothing was opened.")
+        return
+    cwd = Path(info.get("cwd") or ".")
+    cwd = cwd if cwd.is_dir() else Path.cwd()
+    if input(f"Open {LAUNCH[target]} in {cwd}? [Y/n] > ").strip().lower() in (
+        "",
+        "y",
+        "yes",
+    ):
+        extra = ["--add-dir", str(folder)] if target == "claude" else []
+        subprocess.call([program, prompt, *extra], cwd=cwd)
 
 
 def chat_versions(db, key, sid):
@@ -1260,6 +1723,7 @@ def show_chats(db, args):
         getattr(args, "provider", None),
         getattr(args, "search", None),
         [key] if key else (),
+        getattr(args, "subagents", False),
     )
     if key:
         row = next(rows, None)
@@ -1270,19 +1734,19 @@ def show_chats(db, args):
         else:
             print_chat(row)
         return
-    count = 0
+    rows = list(rows)
+    captured = capture_times(db, args.id, {r[5]["file"] for r in rows if not said(r)})
+    rows.sort(key=lambda r: said(r) or captured.get(r[5]["file"], ""), reverse=True)
     for row in rows:
-        key, provider, title, turns, _ = row
         if getattr(args, "full", False):
             print_chat(row)
-            print()
         else:
-            if not count:
-                print("ID          Provider    Turns  Title")
-            print(f"{key}  {provider:<10} {len(turns):>4}  {title}")
-        count += 1
+            print_card(row, row[0], captured.get(row[5]["file"]))
+        print()
     print(
-        f"{count} saved chats  •  Read with loquat chat ID  •  Refresh with loquat backup --local-only"
+        f"{len(rows)} saved chats, newest first  •  Read with loquat chat ID  •  "
+        "Continue one elsewhere with loquat handoff ID  •  "
+        "Refresh with loquat backup --local-only"
     )
 
 
@@ -1580,13 +2044,14 @@ def banner(width, height):
 
 def welcome():
     width, height = shutil.get_terminal_size()
-    print("\n".join(banner(width, height - 10)))
+    print("\n".join(banner(width, height - 11)))
     print()
     for cmd, description in (
         ("run", "Open the live dashboard"),
         ("backup", "Back up agents and request a browser scan"),
         ("status", "Check backup progress"),
         ("chats", "Browse saved conversations"),
+        ("handoff", "Continue a chat in another agent"),
         ("memories", "Browse saved memories"),
         ("files", "Browse local and saved files"),
         ("migrate", "Create a migration ZIP"),
@@ -2130,7 +2595,7 @@ def write_bundle(dest, sid, source, target, rows, notes):
             archive.writestr("README.txt", guide)
             conversations = []
             index = []
-            for key, provider, title, turns, _ in rows:
+            for key, provider, title, turns, *_ in rows:
                 name = f"chats/{provider}-{key}.md"
                 index.append(f"{name}  {title}")
                 manifest["chats"].append(
@@ -2212,8 +2677,9 @@ def migration_bundle(db, args):
             if input(
                 f"Include all {len(rows)} chats? [y] or Enter to select > "
             ).strip().lower() not in ("y", "yes"):
-                for key, src, title, turns, _ in rows:
-                    print(f"{key}  {src:<9} {len(turns):>4}  {title[:90]}")
+                rows.sort(key=said, reverse=True)
+                for row in rows:
+                    print_card(row, row[0])
                 keys = (
                     input("Chat IDs separated by spaces > ").replace(",", " ").split()
                 )
@@ -2344,11 +2810,17 @@ def main():
         "--full", action="store_true", help="Print entire matching transcripts"
     )
     listing.add_argument("--provider", choices=CHAT_SOURCES)
+    listing.add_argument(
+        "--subagents",
+        action="store_true",
+        help="Include logs from sub-agents and automatic reviewers",
+    )
     listing.add_argument("--search", help="Search titles and messages")
     listing.add_argument("--id", type=int, help="Checkpoint number")
     reader = commands.add_parser("chat", help="Read a transcript")
     reader.add_argument(
-        "key", help="Chat ID from loquat chats, current or latest for live Codex"
+        "key",
+        help="Chat ID from loquat chats, latest for the newest live agent chat, or current for this Codex thread",
     )
     reader.add_argument(
         "--versions",
@@ -2356,6 +2828,7 @@ def main():
         help="List distinct saved versions of a browser or agent session",
     )
     reader.add_argument("--id", type=int, help="Checkpoint number")
+    handoff_parser(commands)
     commands.add_parser("list", help="Show saved checkpoints")
     routine = commands.add_parser(
         "schedule", help="Manage hourly macOS or Windows backups"
@@ -2398,11 +2871,13 @@ def main():
         if (
             args.id is not None
             or getattr(args, "versions", False)
-            or getattr(args, "provider", None) not in (None, "codex")
             or getattr(args, "search", None)
         ):
-            parser.error("Live Codex reads cannot use checkpoint or search filters.")
-        live_chat(args.key)
+            parser.error("Live reads cannot use checkpoint or search filters.")
+        live_chat(args.key, getattr(args, "provider", None))
+        return
+    if args.command == "handoff":
+        hand_off(root, args)
         return
     loading = args.command == "recovery" and args.action == "load"
     keyfile = unpack_file(args.file, b"recovery") if loading else None

@@ -124,6 +124,11 @@ class BrowserTest(unittest.TestCase):
             r.show_chats(
                 self.db, Namespace(command="chats", provider=None, search=None, id=None)
             )
+        self.assertIn("Second", output.getvalue())
+        self.assertIn("saved Today", output.getvalue())
+        self.assertNotIn("\033", output.getvalue())
+        output = io.StringIO()
+        with redirect_stdout(output):
             r.show_chats(self.db, Namespace(command="chat", key=key, id=1))
         self.assertIn("First", output.getvalue())
         self.assertNotIn("Second", output.getvalue())

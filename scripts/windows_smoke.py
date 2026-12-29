@@ -33,6 +33,20 @@ with tempfile.TemporaryDirectory(prefix="Loquat test ") as temp:
     assert b"Use metric" in cli("memories", "--full")
     cli("migrate", "--from", "inbox", "--to", "claude", "--yes", "-o", "test.zip")
     assert (home / "test.zip").is_file()
+    session = home / ".codex/sessions/example.jsonl"
+    session.parent.mkdir(parents=True)
+    session.write_text(
+        json.dumps(
+            dict(
+                type="response_item",
+                timestamp="2026-01-02T03:04:05Z",
+                payload=dict(type="message", role="user", content="Plan a trip"),
+            )
+        )
+    )
+    cli("handoff", "latest", "--to", "claude", "--no-launch")
+    (handoff,) = (home / ".loquat/handoffs").glob("*/HANDOFF.md")
+    assert "Plan a trip" in handoff.read_text(encoding="utf8")
     cli("browser", "install")
     try:
         with winreg.OpenKey(

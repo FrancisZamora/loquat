@@ -12,7 +12,7 @@ python="$(brew --prefix)/opt/python@3.13/bin/python3.13"
 if [ ! -x "$python" ]; then brew install python@3.13; fi
 stage=$(mktemp -d)
 "$python" -I -m pip download --disable-pip-version-check --only-binary=:all: --dest "$stage/wheels" "pycryptodomex==3.24.2"
-COPYFILE_DISABLE=1 tar -czf "$archive" loquat.py LICENSE README.md extension/manifest.json extension/*.js extension/popup.html extension/popup.css -C "$stage" wheels
+COPYFILE_DISABLE=1 tar -czf "$archive" loquat.py LICENSE README.md docs extension/manifest.json extension/*.js extension/popup.html extension/popup.css -C "$stage" wheels
 sha=$(shasum -a 256 "$archive" | cut -d' ' -f1)
 url=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().as_uri())' "$archive")
 cat > "$tap/Formula/loquat.rb" <<RUBY

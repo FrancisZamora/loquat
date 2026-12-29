@@ -1,6 +1,6 @@
 # Upgrade a Loquat 0.3 vault
 
-Use this guide only if Loquat reports **Legacy database**. New vaults are encrypted automatically. To transfer chats or memories between providers, use the [migration wizard](../README.md#migration-wizard).
+Use this guide only if Loquat reports **Legacy database**. New vaults are encrypted automatically. To transfer chats or memories between providers, use the [migration wizard](migration.md#migration-wizard).
 
 ## Protect the original
 
