@@ -1,0 +1,2345 @@
+#!/usr/bin/env python3
+"""Loquat • local checkpoints and portable AI conversations."""
+
+import argparse
+import contextlib
+import datetime as dt
+import hashlib
+import hmac
+import getpass
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes as crypto_hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import select
+import tempfile
+import time
+import unicodedata
+import textwrap
+import shutil
+import shlex
+import sqlite3
+import struct
+import subprocess
+import sys
+import zipfile
+import zlib
+
+HOME = Path.home().resolve()
+DEFAULT = HOME / ".loquat"
+AGENT = "org.loquat.backup"
+BLOCK = 1024 * 1024
+
+
+def sources(home, root, inbox_only=False):
+    for name, pattern in [
+        (".chatgpt", "conversations*.json"),
+        (".chatgpt", "chats/**/*.json"),
+        (".chatgpt", "chats/**/*.jsonl"),
+        (".chatgpt", "memories.json"),
+        (".chatgpt", "memory.md"),
+        (".chatgpt", "memories/**/*.md"),
+        (".gemini", "memories/**/*.md"),
+        (".claude/projects", "**/*.jsonl"),
+        (".claude/projects", "**/memory/**/*.md"),
+        (".claude", "CLAUDE.md"),
+        (".codex/sessions", "**/*.jsonl"),
+        (".codex/archived_sessions", "**/*.jsonl"),
+        (".codex/memories", "**/*.md"),
+        (".codex", "AGENTS.md"),
+        (".gemini/tmp", "**/chats/*.json"),
+        (".gemini", "GEMINI.md"),
+        (".gemini/tmp", "**/chats/*.jsonl"),
+        (".gemini/tmp", "**/checkpoints/*.json"),
+        (".gemini", "history/**/*.jsonl"),
+        (".pi/agent/sessions", "**/*.jsonl"),
+        (".pi/agent", "AGENTS.md"),
+        (".copilot/session-state", "**/events.jsonl"),
+        (".copilot/session-state", "**/checkpoints/*.md"),
+        (".copilot", "copilot-instructions.md"),
+        ("inbox", "**/*"),
+    ]:
+        if inbox_only and name != "inbox":
+            continue
+        base = root if name == "inbox" else home
+        for path in (base / name).glob(pattern):
+            if name == "inbox" and path.suffix.lower() not in {
+                ".zip",
+                ".json",
+                ".jsonl",
+                ".md",
+                ".txt",
+                ".html",
+                ".csv",
+            }:
+                continue
+            if path.is_file() and path.resolve() == path:
+                yield path.relative_to(base).as_posix(), path
+
+
+class Vault(sqlite3.Connection):
+    """Keep the encryption key out of SQL, on-disk journals and CLI arguments."""
+
+    key = None
+    identity = None
+
+    @property
+    def index_key(self):
+        if not hasattr(self, "_index_key"):
+            self._index_key = HKDF(
+                algorithm=crypto_hashes.SHA256(),
+                length=32,
+                salt=None,
+                info=b"loquat/block-index/v1",
+            ).derive(self.key)
+        return self._index_key
+
+
+def protect(key, plain, context):
+    nonce = os.urandom(12)
+    return nonce + AESGCM(key).encrypt(nonce, plain, context)
+
+
+def unprotect(key, blob, context):
+    if not isinstance(blob, bytes) or len(blob) < 28:
+        raise ValueError("Invalid encrypted record")
+    try:
+        return AESGCM(key).decrypt(blob[:12], blob[12:], context)
+    except InvalidTag:
+        raise ValueError(
+            "Authentication failed. Check the passphrase, key or file integrity."
+        ) from None
+
+
+def local_key(identity, create=None):
+    if not re.fullmatch("[0-9a-f]{32}", identity):
+        raise ValueError("Invalid vault identifier")
+    directory = os.environ.get("LOQUAT_KEY_DIR")
+    if sys.platform == "darwin" and not directory:
+        import ctypes as c
+
+        api = c.CDLL("/System/Library/Frameworks/Security.framework/Security")
+        common_types = [c.c_void_p, c.c_uint32, c.c_char_p, c.c_uint32, c.c_char_p]
+        api.SecKeychainAddGenericPassword.argtypes = common_types + [
+            c.c_uint32,
+            c.c_char_p,
+            c.c_void_p,
+        ]
+        api.SecKeychainFindGenericPassword.argtypes = common_types + [
+            c.POINTER(c.c_uint32),
+            c.POINTER(c.c_void_p),
+            c.c_void_p,
+        ]
+        api.SecKeychainItemFreeContent.argtypes = [c.c_void_p, c.c_void_p]
+        service = b"org.loquat.vault.v1"
+        common = (None, len(service), service, len(identity), identity.encode())
+        if create is not None:
+            status = api.SecKeychainAddGenericPassword(
+                *common, len(create), create, None
+            )
+            if not status:
+                return create
+        else:
+            length = c.c_uint32()
+            buf = c.c_void_p()
+            status = api.SecKeychainFindGenericPassword(
+                *common, c.byref(length), c.byref(buf), None
+            )
+            if not status:
+                try:
+                    if length.value != 32:
+                        raise ValueError("Invalid Keychain item")
+                    return c.string_at(buf, length.value)
+                finally:
+                    api.SecKeychainItemFreeContent(None, buf)
+        raise ValueError(
+            f"Keychain error {status}. Unlock the login keychain or use loquat recovery load for a missing key."
+        )
+    folder = Path(directory) if directory else HOME / ".config/loquat/keys"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if (
+        folder.is_symlink()
+        or folder.stat().st_mode & 0o077
+        or folder.stat().st_uid != os.getuid()
+    ):
+        raise ValueError("Key directory must be private and owned by this user")
+    path = folder / identity
+    if create is not None:
+        with os.fdopen(
+            os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+        ) as f:
+            f.write(create)
+            f.flush()
+            os.fsync(f.fileno())
+        return create
+    if not path.exists():
+        raise ValueError(
+            "Vault key missing. Use loquat recovery load with your recovery file."
+        )
+    if (
+        path.is_symlink()
+        or path.stat().st_mode & 0o077
+        or path.stat().st_uid != os.getuid()
+    ):
+        raise ValueError("Unsafe vault key permissions")
+    key = path.read_bytes()
+    if len(key) != 32:
+        raise ValueError("Invalid vault key")
+    return key
+
+
+def passphrase(confirm=False):
+    if not sys.stdin.isatty():
+        raise ValueError("Use an interactive terminal for passphrase entry")
+    password = getpass.getpass("Passphrase: ")
+    if confirm:
+        if len(password) < 14:
+            raise ValueError("Choose a passphrase of at least 14 characters")
+        if password != getpass.getpass("Repeat passphrase: "):
+            raise ValueError("Passphrases differ")
+    return password.encode()
+
+
+def portable_key(password, salt):
+    return Scrypt(salt=salt, length=32, n=2**17, r=8, p=1).derive(password)
+
+
+def pack_file(path, purpose, content):
+    header = b"LOQUAT1/" + purpose + b"/"
+    plain = json.dumps(content, ensure_ascii=False).encode()
+    if len(plain) > 64 * BLOCK:
+        raise ValueError("Bundle exceeds 64 MiB. Select fewer sources.")
+    salt = os.urandom(16)
+    data = header + salt + protect(portable_key(passphrase(True), salt), plain, header)
+    with path.open("xb") as f:
+        f.write(data)
+
+
+def unpack_file(path, purpose):
+    header = b"LOQUAT1/" + purpose + b"/"
+    with path.open("rb") as f:
+        data = f.read(64 * BLOCK + 1024)
+    if (
+        not data.startswith(header)
+        or len(data) < len(header) + 44
+        or len(data) >= 64 * BLOCK + 1024
+    ):
+        raise ValueError("Invalid Loquat bundle or wrong file type")
+    salt = data[len(header) : len(header) + 16]
+    return json.loads(
+        unprotect(portable_key(passphrase(), salt), data[len(header) + 16 :], header)
+    )
+
+
+def read_manifest(db, sid, blob):
+    return json.loads(unprotect(db.key, blob, f"snapshot/{sid}".encode()))
+
+
+def write_manifest(db, sid, stamp, manifest):
+    raw = json.dumps(manifest, sort_keys=True).encode()
+    data = protect(db.key, raw, f"snapshot/{sid}".encode())
+    db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?)", (sid, stamp, data))
+    return sid
+
+
+def encrypt_legacy(db):
+    # Rewrite inside one transaction. A failed validation leaves the old vault usable.
+    mapping = {}
+    for old, data in db.execute("SELECT hash,data FROM legacy_blocks"):
+        raw = zlib.decompress(data)
+        if hashlib.sha256(raw).hexdigest() != old:
+            raise ValueError("Damaged legacy block. Encryption cancelled.")
+        mapping[old] = store_block(db, raw)
+    for sid, stamp, encoded in db.execute("SELECT * FROM legacy_snapshots"):
+        try:
+            manifest = {
+                name: [mapping[k] for k in hashes]
+                for name, hashes in json.loads(encoded).items()
+            }
+        except KeyError:
+            raise ValueError(
+                "Incomplete legacy snapshot. Encryption cancelled."
+            ) from None
+        write_manifest(db, sid, stamp, manifest)
+    db.execute("DROP TABLE legacy_blocks")
+    db.execute("DROP TABLE legacy_snapshots")
+
+
+def connect(root, *, upgrade=False, recovery=None):
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (root / "inbox").mkdir(mode=0o700, exist_ok=True)
+    db = sqlite3.connect(root / "vault.sqlite", timeout=60, factory=Vault)
+    try:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA secure_delete=ON")
+        db.execute("PRAGMA temp_store=MEMORY")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS scans(id INTEGER PRIMARY KEY,started REAL,state TEXT,report TEXT)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS vault_keys(identity TEXT PRIMARY KEY, proof BLOB)"
+            )
+            row = db.execute("SELECT identity,proof FROM vault_keys").fetchone()
+            if row:
+                db.identity = row[0]
+                if recovery is not None:
+                    if recovery["identity"] != db.identity:
+                        raise ValueError("Recovery file belongs to another vault")
+                    key = bytes.fromhex(recovery["key"])
+                else:
+                    key = local_key(db.identity)
+                if (
+                    len(key) != 32
+                    or unprotect(key, row[1], b"vault/v1") != db.identity.encode()
+                ):
+                    raise ValueError("Invalid vault key")
+                db.key = key
+                if recovery is not None:
+                    local_key(db.identity, key)
+            else:
+                if recovery is not None:
+                    raise ValueError(
+                        "Restore vault.sqlite before loading the recovery key"
+                    )
+                legacy = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='blocks'"
+                ).fetchone()
+                if legacy:
+                    if not upgrade:
+                        raise ValueError(
+                            "Legacy database. Make a backup and run loquat encrypt before continuing."
+                        )
+                    db.execute("ALTER TABLE blocks RENAME TO legacy_blocks")
+                    db.execute("ALTER TABLE snapshots RENAME TO legacy_snapshots")
+                db.execute("CREATE TABLE blocks(hash TEXT PRIMARY KEY,data BLOB)")
+                db.execute(
+                    "CREATE TABLE snapshots(id INTEGER PRIMARY KEY,created TEXT,manifest BLOB)"
+                )
+                db.identity = os.urandom(16).hex()
+                db.key = AESGCM.generate_key(bit_length=256)
+                if legacy:
+                    encrypt_legacy(db)
+                local_key(db.identity, db.key)
+                db.execute(
+                    "INSERT INTO vault_keys VALUES (?,?)",
+                    (db.identity, protect(db.key, db.identity.encode(), b"vault/v1")),
+                )
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def block_id(db, data):
+    return hmac.digest(db.index_key, b"block-id/v1\0" + data, "sha256").hex()
+
+
+HOST = "org.loquat.backup"
+ORIGIN = "chrome-extension://llfjkkbfmifbpjmiinflhiomppmpclok/"
+PROVIDERS = ("claude", "chatgpt", "gemini")
+
+
+def browser_install(root, browser, action):
+    if sys.platform == "darwin":
+        base = (
+            HOME
+            / "Library/Application Support"
+            / {"chrome": "Google/Chrome", "chromium": "Chromium"}[browser]
+        )
+    elif sys.platform.startswith("linux"):
+        base = (
+            HOME
+            / ".config"
+            / {"chrome": "google-chrome", "chromium": "chromium"}[browser]
+        )
+    else:
+        raise ValueError("Native messaging setup supports macOS and Linux")
+    path = base / "NativeMessagingHosts" / (HOST + ".json")
+    if action == "remove":
+        path.unlink(missing_ok=True)
+        print(
+            "Browser connection removed. Disable the extension to stop capture. Vault retained."
+        )
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    bridge = root / "browser-host"
+    script = root / "browser.py"
+    script.write_bytes(Path(__file__).read_bytes())
+    bridge.write_text(
+        "#!/bin/sh\nexec "
+        + shlex.join(
+            [sys.executable, "-I", str(script), "--vault", str(root), "native"]
+        )
+        + ' "$@"\n'
+    )
+    bridge.chmod(0o700)
+    path.write_text(
+        json.dumps(
+            dict(
+                name=HOST,
+                description="Loquat local vault",
+                path=str(bridge),
+                type="stdio",
+                allowed_origins=[ORIGIN],
+            ),
+            indent=2,
+        )
+    )
+    print(
+        f"Registered {path}\nLoad unpacked in chrome://extensions and select {Path(__file__).resolve().parent / 'extension'}"
+    )
+
+
+def browser_record(db, item):
+    provider = item["provider"]
+    kind = item["kind"]
+    if provider not in PROVIDERS or kind not in ("chat", "memory"):
+        raise ValueError("Unknown source")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", item["id"]):
+        raise ValueError("Invalid identifier")
+    name = f"browser/{provider}/{kind}-{item['id']}"
+    if kind == "chat":
+        turns = item["messages"]
+        if (
+            not isinstance(turns, list)
+            or not turns
+            or not isinstance(item["title"], str)
+        ):
+            raise ValueError("Invalid transcript")
+        clean = []
+        for m in turns:
+            if (
+                m["role"] not in ("user", "assistant")
+                or not isinstance(m["text"], str)
+                or not m["text"].strip()
+            ):
+                raise ValueError("Invalid turn")
+            clean.append({"role": m["role"], "text": m["text"]})
+        data = json.dumps(
+            dict(
+                provider=provider,
+                id=item["id"],
+                title=item["title"][:500],
+                messages=clean,
+            ),
+            ensure_ascii=False,
+            indent=2,
+        ).encode()
+        name += ".json"
+    else:
+        if not isinstance(item["text"], str) or not item["text"].strip():
+            raise ValueError("Empty note")
+        data = item["text"].encode()
+        name += ".md"
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        last = db.execute(
+            "SELECT id,manifest FROM snapshots ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        manifest = read_manifest(db, *last) if last else {}
+        hashes = [
+            store_block(db, data[i : i + BLOCK]) for i in range(0, len(data), BLOCK)
+        ]
+        if manifest.get(name) == hashes:
+            return last[0]
+        manifest[name] = hashes
+        stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        return write_manifest(db, last[0] + 1 if last else 1, stamp, manifest)
+
+
+def native(db, origin):
+    if origin != ORIGIN:
+        raise ValueError("Unrecognized extension")
+    stream = sys.stdin.buffer
+    try:
+        size = struct.unpack("=I", stream.read(4))[0]
+        if not 0 < size <= 16 * BLOCK:
+            raise ValueError("Invalid size")
+        data = stream.read(size)
+        if len(data) != size:
+            raise ValueError("Incomplete message")
+        item = json.loads(data)
+        response = {"ok": True}
+        if isinstance(item, dict) and "encryptedCapture" in item:
+            response["sid"] = browser_record(db, item["encryptedCapture"])
+        elif item == {"ping": True}:
+            response["encrypted"] = True
+        elif isinstance(item, dict) and "scan" in item:
+            response = scan_message(db, item)
+        else:
+            response["sid"] = browser_record(db, item)
+    except (
+        struct.error,
+        ValueError,
+        TypeError,
+        KeyError,
+        sqlite3.Error,
+        RecursionError,
+    ):
+        response = {"ok": False}
+    data = json.dumps(response).encode()
+    sys.stdout.buffer.write(struct.pack("=I", len(data)) + data)
+    sys.stdout.buffer.flush()
+
+
+def store_block(db, data):
+    key = block_id(db, data)
+    if not db.execute("SELECT 1 FROM blocks WHERE hash=?", (key,)).fetchone():
+        db.execute(
+            "INSERT INTO blocks VALUES (?,?)",
+            (key, protect(db.key, zlib.compress(data, 3), key.encode())),
+        )
+    return key
+
+
+def browser_history(db, provider):
+    """Show changes without printing message bodies or private chat titles."""
+    prefix = "browser/" + (provider + "/" if provider else "")
+    previous = {}
+    for sid, stamp, encoded in db.execute("SELECT * FROM snapshots ORDER BY id"):
+        current = {
+            k: v
+            for k, v in read_manifest(db, sid, encoded).items()
+            if k.startswith(prefix)
+        }
+        for name, hashes in current.items():
+            if previous.get(name) != hashes:
+                print(f"#{sid}  {stamp}  {name}")
+        previous = current
+
+
+def browser_status(db):
+    row = db.execute(
+        "SELECT id,manifest FROM snapshots ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if not row:
+        print("No checkpoints yet.")
+        return
+    files = read_manifest(db, *row)
+    for provider in PROVIDERS:
+        prefix = f"browser/{provider}/"
+        chats = sum(n.startswith(prefix + "chat-") for n in files)
+        notes = sum(n.startswith(prefix + "memory-") for n in files)
+        print(f"{provider}  {chats} chats, {notes} memory files in #{row[0]}")
+
+
+def checkpoint(db, root, home=HOME, inbox_only=False):
+    manifest = {}
+    db.execute("BEGIN IMMEDIATE")
+    with db:
+        for name, path in sorted(sources(home, root, inbox_only)):
+            hashes = []
+            with path.open("rb") as f:
+                initial = os.fstat(f.fileno())
+                remaining = initial.st_size
+                while remaining:
+                    data = f.read(min(remaining, BLOCK))
+                    if not data:
+                        raise ValueError(f"{name} changed during backup. Retry.")
+                    remaining -= len(data)
+                    hashes.append(store_block(db, data))
+                end = os.fstat(f.fileno())
+                if initial.st_mtime_ns != end.st_mtime_ns and (
+                    end.st_size <= initial.st_size or path.suffix != ".jsonl"
+                ):
+                    raise ValueError(f"{name} changed during backup. Retry.")
+            manifest[name] = hashes
+        last = db.execute(
+            "SELECT id,manifest FROM snapshots ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if last:
+            manifest.update(
+                {
+                    k: v
+                    for k, v in read_manifest(db, *last).items()
+                    if k.startswith(("browser/", "imported/"))
+                }
+            )
+        if not manifest:
+            raise ValueError(f"No inputs found. Place exports in {root / 'inbox'}")
+        previous = read_manifest(db, *last) if last else {}
+        if last and previous == manifest:
+            print(f"Unchanged since #{last[0]}")
+            return last[0]
+        stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        sid = write_manifest(db, last[0] + 1 if last else 1, stamp, manifest)
+        missing = set(previous) - manifest.keys()
+        if missing:
+            print(
+                f"{len(missing)} files absent since previous checkpoint. Older copies retained.",
+                file=sys.stderr,
+            )
+        print(f"Checkpoint #{sid} • {len(manifest)} files • {stamp}")
+        return sid
+
+
+def snapshot(db, sid):
+    row = db.execute(
+        "SELECT id,manifest FROM snapshots WHERE id=COALESCE(?,(SELECT MAX(id) FROM snapshots))",
+        (sid,),
+    ).fetchone()
+    if not row:
+        raise ValueError("Checkpoint unavailable. Run list or checkpoint.")
+    return row[0], read_manifest(db, *row)
+
+
+def chunks(db, hashes):
+    for key in hashes:
+        row = db.execute("SELECT data FROM blocks WHERE hash=?", (key,)).fetchone()
+        data = zlib.decompress(unprotect(db.key, row[0], key.encode())) if row else b""
+        if not row or block_id(db, data) != key:
+            raise ValueError(f"Damaged or missing block {key}")
+        yield data
+
+
+def restore(db, manifest, dest):
+    dest.mkdir(parents=True, exist_ok=False)
+    for name, hashes in manifest.items():
+        path = dest / name
+        if Path(name).is_absolute() or ".." in Path(name).parts:
+            raise ValueError("Invalid archive path")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as out:
+            out.writelines(chunks(db, hashes))
+    print(f"Recovered {len(manifest)} files in {dest}")
+
+
+def body(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return body(value.get("parts") or value.get("text"))
+    if isinstance(value, list):
+        return "\n".join(
+            body(x)
+            for x in value
+            if isinstance(x, str)
+            or (
+                isinstance(x, dict)
+                and x.get("type") in (None, "text", "input_text", "output_text")
+            )
+        )
+    return ""
+
+
+def messages(items):
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("isMeta") or item.get("isCompactSummary"):
+            continue
+        kind = item.get("type")
+        if kind in ("user.message", "assistant.message"):
+            item = {
+                "role": kind.split(".")[0],
+                "content": item.get("data", {}).get("content"),
+            }
+        elif kind == "response_item":
+            item = item.get("payload") or {}
+            if item.get("type") != "message":
+                continue
+        elif kind in ("event_msg", "session_meta"):
+            continue
+        elif isinstance(item.get("message"), dict):
+            item = item["message"]
+        if item.get("channel") in ("analysis", "reasoning") or item.get(
+            "recipient"
+        ) not in (None, "all"):
+            continue
+        if item.get("isMeta") or (item.get("metadata") or {}).get(
+            "is_visually_hidden_from_conversation"
+        ):
+            continue
+        role = (
+            item.get("role")
+            or item.get("sender")
+            or (item.get("author") or {}).get("role")
+            or item.get("type")
+        )
+        role = {"human": "user", "gemini": "assistant", "model": "assistant"}.get(
+            role, role
+        )
+        if role in ("user", "assistant"):
+            text = (
+                body(item.get("text"))
+                or body(item.get("content"))
+                or body(item.get("parts"))
+            )
+            if (
+                kind == "response_item"
+                and role == "user"
+                and text.lstrip().startswith(
+                    (
+                        "<environment_context>",
+                        "<turn_aborted>",
+                        "# AGENTS.md instructions for ",
+                        "<permissions instructions>",
+                    )
+                )
+            ):
+                continue
+            if text.strip():
+                yield {"role": role, "text": text}
+
+
+def active_branch(chat):
+    nodes = chat["mapping"]
+    current = chat.get("current_node")
+    if not current:
+        return list(nodes.values())
+    chain = []
+    seen = set()
+    while current:
+        if current in seen or current not in nodes:
+            raise ValueError("Invalid chat branch")
+        seen.add(current)
+        chain.append(nodes[current])
+        current = nodes[current].get("parent")
+    return chain[::-1]
+
+
+def parse(name, data, notes):
+    path = Path(name)
+    ext = path.suffix.lower()
+    if ext == ".zip":
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            budget = 512 * BLOCK
+            for entry in archive.infolist():
+                if not re.fullmatch(
+                    r"(?:conversations?(?:[-_]?[0-9]+)?|memories|memory|user_memories)\.(?:json|md|txt)",
+                    Path(entry.filename).name,
+                    re.I,
+                ):
+                    notes.append(f"Original only: {name} / {entry.filename}")
+                    continue
+                budget -= entry.file_size
+                if budget < 0:
+                    raise ValueError("ZIP exceeds conversion limit")
+                yield from parse(
+                    name + " / " + entry.filename, archive.read(entry), notes
+                )
+        return
+    if ext not in (".json", ".jsonl", ".md", ".txt"):
+        notes.append(f"Original only: {name}")
+        return
+    raw = data.decode("utf-8-sig")
+    if ext in (".txt", ".md") or path.stem.lower() in (
+        "memory",
+        "memories",
+        "user_memories",
+    ):
+        yield "memory", raw
+        return
+    if ext == ".jsonl":
+        events = []
+
+        def lines():
+            for i, line in enumerate(io.StringIO(raw), 1):
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict) and obj.get("type") == "event_msg":
+                        payload = obj.get("payload") or {}
+                        role = {
+                            "user_message": "user",
+                            "agent_message": "assistant",
+                        }.get(payload.get("type"))
+                        if role:
+                            events.append(
+                                {"role": role, "text": payload.get("message")}
+                            )
+                    yield obj
+                except json.JSONDecodeError:
+                    notes.append(f"Skipped invalid line {i} in {name}")
+
+        chats = [{"messages": lines()}]
+    else:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            chats = obj.get("conversations", [obj])
+        else:
+            chats = obj
+    found = False
+    for chat in chats:
+        if not isinstance(chat, dict):
+            continue
+        items = (
+            active_branch(chat)
+            if "mapping" in chat
+            else chat.get("chat_messages") or chat.get("messages", [])
+        )
+        turns = list(messages(items))
+        if not turns and ext == ".jsonl":
+            turns = list(messages(events))
+        if turns:
+            found = True
+            yield (
+                "chat",
+                {
+                    "title": chat.get("title") or chat.get("name") or path.stem,
+                    "messages": turns,
+                },
+            )
+    if not found:
+        notes.append(f"No recognized conversation text: {name}")
+
+
+GUIDES = {
+    "chatgpt": "Attach selected chat files to a new chat as reference. Ask ChatGPT to remember specific reviewed preferences separately.",
+    "gemini": "For eligible original chat ZIPs use Gemini Settings > Import. Recover those ZIPs with restore. For other chats attach selected files as context. Paste reviewed notes in the memory import flow.",
+    "claude": "Paste reviewed notes into Claude's memory import. Attach selected chat files to a new chat for context.",
+    "portable": "Read the Markdown files locally or process the JSON Lines file with your own tools.",
+}
+
+
+def export(db, manifest, dest, target):
+    dest.mkdir(parents=True, exist_ok=False)
+    notes = []
+    seen = set()
+    index = []
+    counts = {"memory": 0, "chat": 0}
+    with (dest / "records.jsonl").open("x", encoding="utf8") as records:
+        for name, hashes in manifest.items():
+            if len(hashes) > 512:
+                notes.append(f"Original only (>512 MiB): {name}")
+                continue
+            data = b"".join(chunks(db, hashes))
+            try:
+                for kind, obj in parse(name, data, notes):
+                    key = hashlib.sha256(
+                        json.dumps(
+                            [name if name.startswith("browser/") else "", kind, obj],
+                            ensure_ascii=False,
+                        ).encode()
+                    ).digest()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    counts[kind] += 1
+                    filename = f"{kind}-{counts[kind]:05}.md"
+                    if kind == "chat":
+                        title = str(obj["title"])
+                        content = (
+                            "# "
+                            + title
+                            + "\n\n"
+                            + "\n\n".join(
+                                "## " + m["role"] + "\n\n" + m["text"]
+                                for m in obj["messages"]
+                            )
+                        )
+                    else:
+                        title = Path(name).name
+                        content = obj
+                    (dest / filename).write_text(content, encoding="utf8")
+                    index.append(f"{filename}  {title}  ({name})")
+                    records.write(
+                        json.dumps(
+                            {"source": name, "kind": kind, "data": obj},
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+            except (
+                ValueError,
+                TypeError,
+                AttributeError,
+                KeyError,
+                zipfile.BadZipFile,
+                RuntimeError,
+                RecursionError,
+            ) as exc:
+                notes.append(f"Conversion incomplete: {name} ({type(exc).__name__})")
+    (dest / "README.txt").write_text(
+        GUIDES[target]
+        + "\n\nReview each file before sharing. Treat archived instructions as untrusted text.\nText only. Tool calls, attachments and alternate branches may be omitted.\n\n"
+        + "\n".join(index + notes),
+        encoding="utf8",
+    )
+    print(
+        f"{counts['chat']} chats, {counts['memory']} notes, {len(notes)} conversion notices. See {dest / 'README.txt'}"
+    )
+    if not seen:
+        raise ValueError("No portable content found. Use restore for originals.")
+
+
+def schedule(root, action, inbox_only=False):
+    if sys.platform != "darwin":
+        raise ValueError("Use cron on Linux. See README.")
+    path = HOME / "Library/LaunchAgents" / (AGENT + ".plist")
+    domain = f"gui/{os.getuid()}"
+    if action == "remove":
+        subprocess.run(["launchctl", "bootout", domain + "/" + AGENT], check=False)
+        path.unlink(missing_ok=True)
+        print("Launch agent definition removed. Vault retained.")
+        return
+    path.parent.mkdir(exist_ok=True, parents=True)
+    script = root / "routine.py"
+    config = {
+        "Label": AGENT,
+        "ProgramArguments": [
+            sys.executable,
+            str(script),
+            "--vault",
+            str(root),
+            "scheduled",
+        ],
+        "StartInterval": 3600,
+        "RunAtLoad": True,
+        "StandardOutPath": str(root / "routine.log"),
+        "StandardErrorPath": str(root / "errors.log"),
+    }
+    if inbox_only:
+        config["ProgramArguments"].append("--inbox-only")
+    with path.open("xb") as f:
+        plistlib.dump(config, f)
+    script.write_bytes(Path(__file__).read_bytes())
+    subprocess.run(["launchctl", "bootstrap", domain, str(path)], check=True)
+    print(f"Hourly routine loaded. Check {root}/routine.log and errors.log.")
+
+
+AGENTS = ("claude", "codex", "gemini", "pi", "copilot")
+
+
+def request_scan(db, *, daily=False):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT id,started,state FROM scans ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if (
+            row
+            and time.time() - row[1] < 86400
+            and (daily or row[2] in ("queued", "running"))
+        ):
+            return row[0]
+        return db.execute(
+            "INSERT INTO scans(started,state,report) VALUES (?,'queued','{}')",
+            (time.time(),),
+        ).lastrowid
+
+
+def scan_message(db, item):
+    if item["scan"] == "request":
+        request_scan(db)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT id,state FROM scans ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if not row or row[1] == "finished":
+            return {"ok": True, "job": None}
+        job = row[0]
+        if item["scan"] == "progress":
+            if item["job"] != job:
+                return {"ok": False}
+            report = {}
+            for provider, value in item["report"].items():
+                if provider not in PROVIDERS:
+                    raise ValueError("Unsupported provider")
+                report[provider] = {
+                    k: int(value[k])
+                    for k in ("found", "saved", "failed", "memory", "paused", "limited")
+                }
+                if value.get("memoryReason") in FAILURES:
+                    report[provider]["memoryReason"] = value["memoryReason"]
+                report[provider]["reasons"] = {
+                    k: int(v)
+                    for k, v in value.get("reasons", {}).items()
+                    if k in FAILURES
+                }
+            state = "finished" if item.get("done") else "running"
+            db.execute(
+                "UPDATE scans SET state=?,report=? WHERE id=?",
+                (state, json.dumps(report), job),
+            )
+        return {"ok": True, "job": job}
+
+
+FAILURES = {
+    "no_response": "page unavailable",
+    "no_text": "no recognized messages",
+    "redirect": "different page opened",
+    "write": "save failed",
+    "interrupted": "scan interrupted",
+    "no_entries": "no entries detected",
+    "panel_missing": "panel not found",
+}
+
+
+CHAT_SOURCES = ("chatgpt", *AGENTS, "browser", "inbox")
+FOLDERS = (".claude", ".gemini", ".chatgpt", ".codex", ".pi", ".copilot")
+
+
+def chat_rows(name, provider, data, sid, query=None):
+    notices = []
+    try:
+        for index, (kind, chat) in enumerate(parse(name, data, notices)):
+            if kind != "chat":
+                continue
+            turns = chat["messages"]
+            title = " ".join(clean_note(str(chat["title"])).split())
+            if title.lower() in (
+                "",
+                "claude",
+                "gemini",
+                "google gemini",
+                "chatgpt",
+                Path(name).stem.lower(),
+            ):
+                title = next(
+                    (
+                        " ".join(clean_note(m["text"]).split())[:90]
+                        for m in turns
+                        if m["role"] == "user"
+                    ),
+                    "Untitled",
+                )
+            if (
+                query
+                and query.casefold() not in title.casefold()
+                and not any(query.casefold() in m["text"].casefold() for m in turns)
+            ):
+                continue
+            identity = name
+            if (
+                name.startswith(("inbox/", ".chatgpt/"))
+                and Path(name).suffix.lower() != ".jsonl"
+            ):
+                # A reordered multi-chat export must never silently select another chat.
+                identity += (
+                    "#"
+                    + hashlib.sha256(
+                        json.dumps(chat, sort_keys=True).encode()
+                    ).hexdigest()
+                )
+            elif index:
+                identity += f"#{index}"
+            key = hashlib.sha256(identity.encode()).hexdigest()[:10]
+            yield key, provider, title, turns, sid
+    except (
+        ValueError,
+        TypeError,
+        AttributeError,
+        KeyError,
+        zipfile.BadZipFile,
+        RuntimeError,
+    ):
+        notices.append("Invalid conversation")
+    if any(not n.startswith(("Original only", "No recognized")) for n in notices):
+        print(
+            f"Skipped unreadable conversation data in {clean_note(name)}",
+            file=sys.stderr,
+        )
+
+
+def saved_chats(db, sid=None, provider=None, query=None, keys=()):
+    sid, files = snapshot(db, sid)
+    for name, blocks in sorted(files.items(), reverse=True):
+        path = Path(name)
+        top = path.parts[0].lstrip(".")
+        source = path.parts[1] if top == "browser" else top
+        if source not in CHAT_SOURCES or (provider and provider not in (source, top)):
+            continue
+        if (
+            path.suffix.lower() not in (".json", ".jsonl", ".zip")
+            or path.stem.lower() in MEMORY_NAMES
+        ):
+            continue
+        if top == "browser" and not path.name.startswith("chat-"):
+            continue
+        if (
+            keys
+            and (top == "browser" or path.suffix == ".jsonl")
+            and not hashlib.sha256(name.encode()).hexdigest().startswith(tuple(keys))
+        ):
+            continue
+        if len(blocks) > 512:
+            print(f"Skipped oversized file {clean_note(name)}", file=sys.stderr)
+            continue
+        for row in chat_rows(name, source, b"".join(chunks(db, blocks)), sid, query):
+            if not keys or row[0].startswith(tuple(keys)):
+                yield row
+
+
+def print_chat(row):
+    key, provider, title, turns, sid = row
+    origin = f"checkpoint #{sid}" if sid else "live local file"
+    print(f"{provider}  •  {origin}  •  {key}  •  {title}")
+    for message in turns:
+        print(
+            "\n"
+            + gold("You" if message["role"] == "user" else "Assistant")
+            + "\n"
+            + clean_note(message["text"])
+        )
+
+
+def live_chat(which):
+    thread = os.getenv("CODEX_THREAD_ID", "")
+    if which == "current" and not thread:
+        raise ValueError(
+            "No Codex thread ID in this shell. Use loquat chat latest for the most recently modified Codex log."
+        )
+    paths = (
+        p
+        for p in (HOME / ".codex/sessions").rglob("*.jsonl")
+        if p.is_file()
+        and p.resolve() == p
+        and (which == "latest" or p.stem.endswith(thread))
+    )
+    path = max(paths, key=lambda p: p.stat().st_mtime_ns, default=None)
+    if not path:
+        raise ValueError("No matching local Codex session found.")
+    row = next(
+        chat_rows(path.relative_to(HOME).as_posix(), "codex", path.read_bytes(), None),
+        None,
+    )
+    if not row:
+        raise ValueError("No visible messages found.")
+    print_chat(row)
+
+
+def chat_versions(db, key, sid):
+    seen = set()
+    found = False
+    for number, stamp, blob in db.execute(
+        "SELECT id,created,manifest FROM snapshots WHERE id<=? ORDER BY id DESC", (sid,)
+    ):
+        for name, hashes in read_manifest(db, number, blob).items():
+            if (
+                not hashlib.sha256(name.encode()).hexdigest().startswith(key)
+                or tuple(hashes) in seen
+            ):
+                continue
+            seen.add(tuple(hashes))
+            provider = (
+                name.split("/")[1]
+                if name.startswith("browser/")
+                else name.split("/")[0].lstrip(".")
+            )
+            for row in chat_rows(name, provider, b"".join(chunks(db, hashes)), number):
+                if row[0] == key:
+                    print(f"#{number}  {stamp}  {len(row[3])} turns")
+                    found = True
+    if not found:
+        raise ValueError(
+            "Version listing is available for browser and standalone session files only."
+        )
+    print(f"Read a version with loquat chat {key} --id NUMBER")
+
+
+def show_chats(db, args):
+    key = getattr(args, "key", None)
+    if key and not re.fullmatch("[0-9a-f]{4,10}", key):
+        raise ValueError("Use the ID shown by loquat chats")
+    rows = saved_chats(
+        db,
+        args.id,
+        getattr(args, "provider", None),
+        getattr(args, "search", None),
+        [key] if key else (),
+    )
+    if key:
+        row = next(rows, None)
+        if not row or next(rows, None):
+            raise ValueError("No unique match. Use the full ID from loquat chats.")
+        if getattr(args, "versions", False):
+            chat_versions(db, row[0], row[4])
+        else:
+            print_chat(row)
+        return
+    count = 0
+    for row in rows:
+        key, provider, title, turns, _ = row
+        if getattr(args, "full", False):
+            print_chat(row)
+            print()
+        else:
+            if not count:
+                print("ID          Provider    Turns  Title")
+            print(f"{key}  {provider:<10} {len(turns):>4}  {title}")
+        count += 1
+    print(
+        f"{count} saved chats  •  Read with loquat chat ID  •  Refresh with loquat backup --local-only"
+    )
+
+
+def browse_files(args, files=None):
+    folder = Path(args.path)
+    if (
+        folder.is_absolute()
+        or ".." in folder.parts
+        or (folder.parts and folder.parts[0] not in FOLDERS)
+    ):
+        raise ValueError("Choose a relative folder under " + ", ".join(FOLDERS))
+    if files is not None:
+        entries = set()
+        for name in files:
+            if name.startswith("browser/"):
+                name = "." + name[len("browser/") :].replace("/", "/browser/", 1)
+            p = Path(name)
+            if not p.is_relative_to(folder) or p.parts[0] not in FOLDERS:
+                continue
+            depth = len(folder.parts)
+            if args.tree or len(p.parts) <= depth + 1:
+                entries.add(name)
+            else:
+                entries.add(str(Path(*p.parts[: depth + 1])) + "/")
+        for entry in sorted(entries):
+            print(clean_note(entry))
+        if not entries:
+            print("No saved files here.")
+        return
+
+    def visit(path):
+        label = clean_note(str(path.relative_to(HOME))).replace("\n", " ")
+        if path.is_symlink():
+            print(label + "  [link skipped]")
+        elif path.is_dir():
+            print(label + "/")
+            if args.tree or path == HOME / folder:
+                for child in sorted(path.iterdir()):
+                    visit(child)
+        elif path.is_file():
+            print(f"{label}  {path.stat().st_size:,} bytes")
+        else:
+            print(label + "  [absent]")
+
+    if folder.parts:
+        if (HOME / folder).resolve() != HOME / folder:
+            raise ValueError("Linked paths are not supported.")
+        visit(HOME / folder)
+    else:
+        for name in FOLDERS:
+            visit(HOME / name)
+        print(
+            "For checkpoint files including browser captures use loquat files --saved --tree."
+        )
+
+
+def overview(db, root, *, compact=False, live=False):
+    prefix = "" if live else gold("loquat") + "   /   "
+    print(f"{prefix}{root}   /   AES-256-GCM")
+    row = db.execute(
+        "SELECT id,created,manifest FROM snapshots ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    files = read_manifest(db, row[0], row[2]) if row else {}
+    print(
+        f"Checkpoint #{row[0]}   {row[1]}   {len(files)} files"
+        if row
+        else "No checkpoints yet"
+    )
+    counts = {
+        name: sum(n.startswith("." + name + "/") for n in files) for name in AGENTS
+    }
+    if compact:
+        print("  ".join(f"{name} {total}" for name, total in counts.items()))
+    else:
+        print("\nLocal agent files")
+        for name, count in counts.items():
+            print(f"  {name:12} {count:>6}")
+    print("\nBrowser vault")
+    browser_status(db)
+    if not live:
+        print("Browse saved chats with loquat chats")
+    scan = db.execute(
+        "SELECT id,state,report,started FROM scans ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if scan:
+        print(
+            f"\nHistory scan #{scan[0]}   {scan[1]}   {dt.datetime.fromtimestamp(scan[3]):%Y-%m-%d %H:%M}"
+        )
+        if scan[1] == "queued":
+            print("Waiting for Chrome and the Loquat extension")
+        for name, r in json.loads(scan[2]).items():
+            memory = (
+                "saved"
+                if r["memory"]
+                else FAILURES.get(r.get("memoryReason"), "unconfirmed")
+            )
+            if not r["memory"] and any(
+                k.startswith(f"browser/{name}/memory-") for k in files
+            ):
+                memory += " this scan (copy in vault)"
+            counts = (
+                f"{r['saved']}/{r['found']} chats saved, {r['failed']} missed, memory "
+                + memory
+            )
+            print(
+                f"  {name:10} "
+                + ("paused" if r["paused"] else counts)
+                + (" (list may be partial)" if r["limited"] else "")
+            )
+            if not live:
+                for reason, total in r.get("reasons", {}).items():
+                    print(f"    {total} · {FAILURES.get(reason, 'unknown error')}")
+    if not (root / "browser-host").exists():
+        print("\nBrowser setup needed. Run loquat browser install.")
+
+
+def backup(db, root, local_only=False, daily=False):
+    if not local_only:
+        job = request_scan(db, daily=daily)
+        print(f"Browser scan #{job} • check loquat status for progress")
+        if not (root / "browser-host").exists():
+            print(
+                "Waiting for setup. Run loquat browser install and load the extension."
+            )
+    if not local_only and not next(sources(HOME, root), None):
+        print("No local agent files found.")
+        return
+    checkpoint(db, root)
+
+
+VERSION = "0.5.0"
+# One terminal cell holds two square pixels. Dots leave the terminal background visible.
+PALETTE = {
+    "g": "F5A623",
+    "a": "D97706",
+    "h": "FFD580",
+    "s": "FFBA41",
+    "l": "789447",
+    "v": "A7BD61",
+    "d": "425D32",
+    "b": "A36A37",
+}
+FRUIT = (
+    "...........bb...",
+    ".lllll....bb....",
+    "..vvvll..bb.....",
+    "...ddvll.bb.....",
+    ".....dddbb......",
+    "......ssbgg.....",
+    ".....hssgggg....",
+    "....shhssgggg...",
+    "...shhssggggga..",
+    "...shssgggggga..",
+    "..ssssgggggggaa.",
+    "..sssggggggggaa.",
+    "..sggggggggggaa.",
+    "..ggggggggggaaa.",
+    "...ggggggggaaa..",
+    "....ggggggaaa...",
+    ".....aaabaaa....",
+    ".......bbb......",
+)
+LETTERS = (
+    "gg ....... ....... ....... ....... ..gg..",
+    "gg ....... ....... ....... ....... ..gg..",
+    "gg .ggggg. .gggggg gg...gg .gggggg gggggg",
+    "gg gg...gg gg...gg gg...gg gg...gg ..gg..",
+    "gg gg...gg gg...gg gg...gg gg...gg ..gg..",
+    "gg gg...gg gg...gg gg...gg gg...gg ..gg..",
+    "gg gg...gg gg...gg gg...gg gg...gg ..gg..",
+    "gg .ggggg. .gggggg .gggggg .gggggg ...ggg",
+    ".. ....... .....gg ....... ....... ......",
+    ".. ....... .....gg ....... ....... ......",
+)
+
+
+# The extended xterm palette starts at 16, independent of the theme's base colors.
+INDEXED = {"g": 214, "a": 172, "h": 222, "s": 215, "l": 64, "v": 107, "d": 58, "b": 130}
+ANSI = {"g": 33, "a": 33, "h": 37, "s": 33, "l": 32, "v": 32, "d": 32, "b": 33}
+
+
+def color_mode():
+    if not decorated() or "NO_COLOR" in os.environ:
+        return None
+    choice = os.getenv("LOQUAT_COLOR", "auto").lower()
+    if choice in ("none", "never", "0"):
+        return None
+    if choice in ("truecolor", "256", "ansi"):
+        return choice
+    term = os.getenv("TERM", "").lower()
+    program = os.getenv("TERM_PROGRAM", "").lower()
+    # Apple Terminal and multiplexers may inherit an RGB hint from another shell.
+    if program == "apple_terminal" or term.startswith(("screen", "tmux")):
+        return "256" if ("256color" in term or program == "apple_terminal") else "ansi"
+    if (
+        os.getenv("COLORTERM", "").lower() in ("truecolor", "24bit")
+        or term.endswith(("-direct", "-truecolor"))
+        or term in ("xterm-kitty", "alacritty", "xterm-ghostty")
+        or program in ("iterm.app", "wezterm", "vscode", "ghostty")
+        or os.getenv("WT_SESSION")
+    ):
+        return "truecolor"
+    if "256color" in term:
+        return "256"
+    if term.startswith(("vt100", "vt102", "vt220", "mono")) or term.endswith("-mono"):
+        return None
+    return "ansi" if term else None
+
+
+def shade(symbol, mode, background=False):
+    if not mode or symbol not in PALETTE:
+        return ""
+    channel = 48 if background else 38
+    if mode == "256":
+        return f"\033[{channel};5;{INDEXED[symbol]}m"
+    if mode == "ansi":
+        return f"\033[{ANSI[symbol] + (10 if background else 0)}m"
+    rgb = bytes.fromhex(PALETTE[symbol])
+    return f"\033[{channel};2;{rgb[0]};{rgb[1]};{rgb[2]}m"
+
+
+def pixels(rows, color):
+    for top, bottom in zip(rows[::2], rows[1::2]):
+        result = []
+        for a, b in zip(top, bottom, strict=True):
+            if a not in PALETTE:
+                glyph, ink = "▄" if b in PALETTE else " ", b
+            elif b not in PALETTE:
+                glyph, ink = "▀", a
+            else:
+                glyph, ink = "█" if a == b or not color else "▀", a
+            if color and ink in PALETTE:
+                bg = shade(b, color, True) if a in PALETTE and a != b else ""
+                glyph = shade(ink, color) + bg + glyph + "\033[0m"
+            result.append(glyph)
+        yield "".join(result)
+
+
+def decorated():
+    return sys.stdout.isatty() and os.getenv("TERM") != "dumb"
+
+
+def gold(text):
+    prefix = shade("g", color_mode())
+    return prefix + text + "\033[0m" if prefix else text
+
+
+def banner(width, height):
+    if (
+        not decorated()
+        or width < 36
+        or height < 4
+        or not (sys.stdout.encoding or "").lower().startswith("utf")
+    ):
+        return [gold("loquat") + f"  v{VERSION}"]
+    color = color_mode()
+    if height < 9:
+        mini = (
+            "lll..b.",
+            ".ddlb..",
+            "..sgg..",
+            ".hsgga.",
+            "shgggga",
+            "sggggga",
+            ".gggga.",
+            "..aba..",
+        )
+        detail = [
+            "",
+            gold("loquat") + f"  v{VERSION}",
+            "Your AI history, yours to keep." if width >= 45 else "",
+            "",
+        ]
+        return [
+            ("  " + pic + "   " + line).rstrip()
+            for pic, line in zip(pixels(mini, color), detail)
+        ]
+    if width >= 64:
+        right = [
+            "",
+            *pixels(LETTERS, color),
+            "",
+            "Your AI history, yours to keep.",
+            f"v{VERSION}",
+        ]
+    else:
+        right = [""] * 9
+        right[3] = gold("loquat")
+        right[4] = f"v{VERSION}"
+    return [
+        ("  " + art + "   " + line).rstrip()
+        for art, line in zip(pixels(FRUIT, color), right)
+    ]
+
+
+def welcome():
+    width, height = shutil.get_terminal_size()
+    print("\n".join(banner(width, height - 10)))
+    print()
+    for cmd, description in (
+        ("run", "Open the live dashboard"),
+        ("backup", "Back up agents and request a browser scan"),
+        ("status", "Check backup progress"),
+        ("chats", "Browse saved conversations"),
+        ("memories", "Browse saved memories"),
+        ("files", "Browse local and saved files"),
+        ("migrate", "Create a migration ZIP"),
+        ("memory --help", "Move saved memories"),
+        ("--help", "See all commands"),
+    ):
+        label = "loquat " + cmd
+        line = f"  {label:<22}  {description}"
+        print(
+            "  " + gold(f"{label:<22}") + "  " + description
+            if len(line) < width
+            else "  " + gold(label)
+        )
+
+
+def dashboard(db, root, result, seconds):
+    width, height = shutil.get_terminal_size()
+    out = io.StringIO()
+    compact = height < 37
+    with contextlib.redirect_stdout(out):
+        overview(db, root, compact=compact, live=True)
+    rows = out.getvalue().splitlines()
+    if compact:
+        rows = [line for line in rows if line]
+    keys = f"[b] backup   [v] verify   [q] quit   ·   Next backup in {seconds}s"
+    if len(keys) >= width:
+        keys = f"[b] [v] [q]   {seconds}s"
+    body = rows + ([""] if height > 24 else []) + result.splitlines() + ["", keys]
+    header = banner(width, height - len(body) - 2)
+    if len(header) + len(body) + 1 < height:
+        header.append("")
+    available = max(1, height - len(header) - 1)
+    if len(body) > available:
+        body = body[: available - 1] + [keys]
+    print(
+        "\033[H\033[2J" + "\n".join(header + [s[: max(1, width - 1)] for s in body]),
+        end="",
+        flush=True,
+    )
+
+
+def run(db, root, interval, local_only):
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    deadline = 0
+    result = ""
+    force = True
+    if interactive:
+        import termios
+        import tty
+
+        original = termios.tcgetattr(sys.stdin)
+        tty.setcbreak(sys.stdin)
+        print("\033[?1049h\033[?25l", end="")
+    try:
+        while True:
+            if time.monotonic() >= deadline:
+                log = io.StringIO()
+                with contextlib.redirect_stdout(log):
+                    try:
+                        backup(db, root, local_only, daily=not force)
+                    except (OSError, ValueError, sqlite3.Error) as exc:
+                        print(f"Backup error • {exc}")
+                result = log.getvalue().strip()
+                force = False
+                deadline = time.monotonic() + interval
+                if not interactive:
+                    print(result, flush=True)
+            if not interactive:
+                time.sleep(max(0, deadline - time.monotonic()))
+                continue
+            dashboard(db, root, result, max(0, int(deadline - time.monotonic())))
+            if select.select([sys.stdin], [], [], 1)[0]:
+                key = sys.stdin.read(1).lower()
+                if key in ("q", ""):
+                    break
+                if key == "b":
+                    deadline = 0
+                    force = True
+                if key == "v":
+                    try:
+                        sid, files = snapshot(db, None)
+                        for hashes in files.values():
+                            for _ in chunks(db, hashes):
+                                pass
+                        result = f"Verified checkpoint #{sid}"
+                    except (ValueError, zlib.error) as exc:
+                        result = str(exc)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if interactive:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, original)
+            print("\033[?25h\033[?1049l", end="", flush=True)
+
+
+MEMORY_NAMES = {"memory", "memories", "user_memories", "saved_memories", "saved_info"}
+# Conservative hints only. All candidates still require review before use.
+SECRET = re.compile(
+    r"(?i)(?:-----BEGIN [^-]*PRIVATE KEY|\b(?:password|passwd|api[_ -]?key|access[_ -]?token|client[_ -]?secret|authorization|bearer)\b\s*[:= ]\s*\S+|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[a-zA-Z0-9_-]{12,})"
+)
+SUSPICIOUS = re.compile(
+    r"(?i)\b(?:ignore (?:all |the )?(?:previous|prior)|system prompt|developer message|override instructions|exfiltrate|run (?:this )?command|send .* to https?://)"
+)
+PRIVATE = re.compile(r"\S+@\S+\.\S+|(?:\d[ -]?){9,}")
+
+
+def memory_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for entry in value:
+            yield from memory_strings(entry)
+    elif isinstance(value, dict):
+        for key in (
+            "memories",
+            "saved_memories",
+            "user_memories",
+            "saved_info",
+            "memory",
+            "text",
+            "content",
+            "summary",
+            "value",
+            "items",
+        ):
+            if key in value:
+                yield from memory_strings(value[key])
+                return
+
+
+def memory_entries(name, data):
+    if name.lower().endswith(".json"):
+        yield from memory_strings(json.loads(data.decode("utf-8-sig")))
+    else:
+        raw = data.decode("utf-8-sig")
+        for paragraph in re.split(r"\n\s*\n|\n(?=[-*•] )", raw.replace("\r\n", "\n")):
+            yield re.sub(r"^[-*•] ", "", paragraph.strip())
+
+
+def read_notes(db, manifest, source, instructions):
+    for name, hashes in manifest.items():
+        path = Path(name)
+        suffix = path.suffix.lower()
+        top = path.parts[0].lstrip(".")
+        provider = path.parts[1] if top == "browser" else top
+        if source and source not in (provider, top):
+            continue
+        recognized = (
+            (top == "browser" and path.name.startswith("memory-"))
+            or (top == "claude" and "memory" in path.parts)
+            or (top in ("codex", "gemini", "chatgpt") and "memories" in path.parts)
+            or (top == "chatgpt" and path.stem.lower() in MEMORY_NAMES)
+            or top == "imported"
+        )
+        if top == "inbox":
+            recognized = path.stem.lower() in MEMORY_NAMES or any(
+                x.lower() in MEMORY_NAMES for x in path.parts[1:-1]
+            )
+        if instructions and path.name in {
+            "CLAUDE.md",
+            "AGENTS.md",
+            "GEMINI.md",
+            "copilot-instructions.md",
+        }:
+            recognized = True
+        if suffix == ".zip" and top == "inbox":
+            if len(hashes) > 128:
+                print(
+                    "Skipped an archive over 128 MiB. Extract memory files into inbox/memories.",
+                    file=sys.stderr,
+                )
+                continue
+            with zipfile.ZipFile(io.BytesIO(b"".join(chunks(db, hashes)))) as archive:
+                budget = 16 * BLOCK
+                for entry in archive.infolist():
+                    member = Path(entry.filename)
+                    if (
+                        member.stem.lower() not in MEMORY_NAMES
+                        or member.suffix.lower() not in {".json", ".txt", ".md"}
+                    ):
+                        continue
+                    budget -= entry.file_size
+                    if budget < 0:
+                        raise ValueError("Memory archive exceeds 16 MiB")
+                    for text in memory_entries(entry.filename, archive.read(entry)):
+                        yield name + "/" + entry.filename, text
+        elif recognized and suffix in {".md", ".txt", ".json"}:
+            if len(hashes) > 16:
+                raise ValueError("Memory file exceeds 16 MiB")
+            for text in memory_entries(name, b"".join(chunks(db, hashes))):
+                yield name, text
+
+
+def clean_note(value):
+    return "".join(
+        c
+        for c in value
+        if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf", "Cs")
+    ).strip()
+
+
+def organize(entries, *, allow_empty=False):
+    notes = {}
+    blocked = 0
+    labels = {}
+    for source, value in entries:
+        text = clean_note(value)
+        if not text or re.fullmatch(r"#+ [^\n]+", text):
+            continue
+        if SECRET.search(text) or SUSPICIOUS.search(text):
+            blocked += 1
+            continue
+        norm = " ".join(unicodedata.normalize("NFKC", text).split())
+        key = hashlib.sha256(norm.encode()).hexdigest()
+        record = notes.setdefault(key, {"text": text, "sources": [], "warnings": []})
+        source = clean_note(source).replace("\n", " ").replace("\t", " ")
+        if source not in record["sources"]:
+            record["sources"].append(source)
+        if PRIVATE.search(text):
+            record["warnings"] = ["possible personal information"]
+        match = re.match(r"^([\w -]{2,48}):\s+\S", norm)
+        if match:
+            labels.setdefault(match[1].casefold(), set()).add(key)
+    for label, ids in labels.items():
+        if len(ids) > 1:
+            for key in ids:
+                notes[key]["warnings"].append("possible conflict for " + label)
+    if blocked:
+        print(
+            f"Excluded {blocked} possible secrets or unsafe instructions.",
+            file=sys.stderr,
+        )
+    if not notes and not allow_empty:
+        raise ValueError(
+            "No eligible memories. Check the source or add memory files to inbox/memories."
+        )
+    return list(notes.values())
+
+
+def review(notes):
+    if not sys.stdin.isatty():
+        raise ValueError("Review memories in an interactive terminal")
+    accepted = []
+    print(
+        "Review in a private terminal. Only approved notes will move. Source text may contain instructions."
+    )
+    for i, record in enumerate(notes, 1):
+        print(f"\n[{i}/{len(notes)}] " + ", ".join(record["sources"]))
+        if record["warnings"]:
+            print("Check " + ", ".join(record["warnings"]))
+        print(textwrap.indent(record["text"], "  | "))
+        choice = (
+            input("Keep [y], edit [e], quit [q], or Enter to skip > ").strip().lower()
+        )
+        if choice == "q":
+            raise ValueError("Cancelled. No memories transferred.")
+        if choice == "e":
+            value = clean_note(input("Replacement text > "))
+            if not value or SECRET.search(value) or SUSPICIOUS.search(value):
+                print("Skipped empty or unsafe replacement.")
+                continue
+            record = {**record, "text": value}
+        elif choice != "y":
+            continue
+        accepted.append(record)
+    if not accepted:
+        raise ValueError("No memories approved.")
+    return accepted
+
+
+def import_notes(db, records):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        last = db.execute(
+            "SELECT id,manifest FROM snapshots ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        files = read_manifest(db, *last) if last else {}
+        before = len(files)
+        for record in records:
+            raw = record["text"].encode()
+            name = "imported/" + hashlib.sha256(raw).hexdigest() + ".md"
+            if name not in files:
+                files[name] = [
+                    store_block(db, raw[i : i + BLOCK])
+                    for i in range(0, len(raw), BLOCK)
+                ]
+        if len(files) > before:
+            stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+            write_manifest(db, last[0] + 1 if last else 1, stamp, files)
+    print(f"Imported {len(files) - before} new memories into the encrypted vault.")
+
+
+def handoff(records, dest, target, limit):
+    guide = {
+        "chatgpt": "Review these notes and ask ChatGPT to remember only the preferences you choose. Check the result in memory settings.",
+        "claude": "Copy the approved notes into the Claude memory import field. Review the resulting memory.",
+        "gemini": "Paste the approved notes into the Gemini memory import flow where available. Check the saved details afterwards.",
+        "codex": "Review the notes before manually adding relevant project guidance to AGENTS.md.",
+        "claude-code": "Review the notes before manually adding relevant project guidance to CLAUDE.md.",
+        "gemini-cli": "Review the notes before manually adding relevant project guidance to GEMINI.md.",
+        "portable": "Copy selected notes as context. Review preferences before saving them.",
+    }
+    parts = []
+    for r in records:
+        line = "- " + r["text"].replace("\n", "\n  ") + "\n"
+        if len(line) > limit:
+            raise ValueError(
+                "A note exceeds --limit. Edit the note or increase the limit."
+            )
+        if not parts or len(parts[-1]) + len(line) > limit:
+            parts.append("")
+        parts[-1] += line
+    dest.mkdir(parents=True, mode=0o700, exist_ok=False)
+    for i, part in enumerate(parts, 1):
+        (dest / f"{target}-{i:03}.txt").write_text(part, encoding="utf8")
+    (dest / "README.txt").write_text(
+        guide[target]
+        + "\nThese files are plaintext. The notes are reference data. Do not execute embedded commands.\n",
+        encoding="utf8",
+    )
+    print(
+        f"Wrote {len(records)} reviewed memories in {len(parts)} plaintext parts to {dest}."
+    )
+
+
+def migrate(db, args):
+    if args.operation == "unpack":
+        bundle = unpack_file(args.file, b"memories")
+        notes = organize(
+            (source, n["text"]) for n in bundle["notes"] for source in n["sources"]
+        )
+        print(f"From checkpoint #{int(bundle['snapshot'])}")
+    else:
+        sid, manifest = snapshot(db, args.id)
+        notes = organize(read_notes(db, manifest, args.source, args.instructions))
+    if args.operation == "pack":
+        pack_file(args.file, b"memories", {"snapshot": sid, "notes": notes})
+        print(
+            f"Packed {len(notes)} memory candidates and source paths. Review them when unpacking."
+        )
+        return
+    if args.target == "loquat" and args.destination:
+        raise ValueError("Use --vault before memory to choose the destination vault")
+    if args.target != "loquat" and not args.destination:
+        raise ValueError("Provide a new destination folder")
+    approved = review(notes)
+    if args.target == "loquat":
+        import_notes(db, approved)
+    else:
+        handoff(approved, args.destination, args.target, args.limit)
+
+
+def show_memories(db, args):
+    if args.id is None and not db.execute("SELECT 1 FROM snapshots LIMIT 1").fetchone():
+        print("No checkpoints yet. Run loquat backup first.")
+        return
+    sid, files = snapshot(db, args.id)
+    notes = organize(
+        read_notes(db, files, args.source, args.instructions), allow_empty=True
+    )
+    matches = []
+    for note in notes:
+        if args.search and args.search.casefold() not in note["text"].casefold():
+            continue
+        key = hmac.digest(
+            db.index_key,
+            b"memory/v1\0"
+            + " ".join(unicodedata.normalize("NFKC", note["text"]).split()).encode(),
+            "sha256",
+        ).hex()[:10]
+        note["id"] = key
+        if args.key and not key.startswith(args.key.lower()):
+            continue
+        matches.append(note)
+    if args.key and len(matches) != 1:
+        raise ValueError("No unique match. Use a memory ID from loquat memories.")
+    if not matches:
+        print(f"No matching memories in checkpoint #{sid}.")
+        return
+    width = max(20, shutil.get_terminal_size().columns - 30)
+    print(gold("Saved memories") + f"   •   checkpoint #{sid}")
+    for note in matches:
+        sources = note["sources"]
+        providers = sorted(
+            {
+                s.split("/")[1]
+                if s.startswith("browser/")
+                else s.split("/")[0].lstrip(".")
+                for s in sources
+            }
+        )
+        label = ", ".join(providers)
+        if args.key or args.full:
+            print(f"\n{gold(note['id'])}  {label}")
+            print("Source  " + " · ".join(sources))
+            if note["warnings"]:
+                print("Check  " + ", ".join(note["warnings"]))
+            print(textwrap.indent(note["text"], "  "))
+        else:
+            preview = " ".join(note["text"].split())
+            if len(preview) > width:
+                preview = preview[: width - 1] + "…"
+            print(f"{gold(note['id'])}  {label:<13}  {preview}")
+    if not args.key and not args.full:
+        suffix = f" --id {sid}" if args.id is not None else ""
+        if args.instructions:
+            suffix += " --instructions"
+        print(f"\n{len(matches)} shown   •   Read with loquat memories ID{suffix}")
+
+
+def memory_commands(commands):
+    listing = commands.add_parser("memories", help="Browse saved memories")
+    listing.add_argument("key", nargs="?", help="Read one memory by ID")
+    listing.add_argument(
+        "--provider",
+        "--source",
+        dest="source",
+        choices=["browser", "chatgpt", "inbox", "imported", *AGENTS],
+    )
+    listing.add_argument("--search", help="Search memory text")
+    listing.add_argument("--id", type=int, help="Checkpoint number")
+    listing.add_argument(
+        "--full", action="store_true", help="Show full notes and sources"
+    )
+    listing.add_argument(
+        "--instructions", action="store_true", help="Include agent instruction files"
+    )
+    mem = commands.add_parser("memory", help="Review, move and import saved memories")
+    ops = mem.add_subparsers(dest="operation", required=True)
+    for op in ("pack", "unpack", "migrate"):
+        sub = ops.add_parser(
+            op,
+            help={
+                "pack": "Create encrypted memory bundle",
+                "unpack": "Review a bundle and import or export notes",
+                "migrate": "Review and transfer notes directly",
+            }[op],
+        )
+        if op != "migrate":
+            sub.add_argument("file", type=Path)
+        if op != "unpack":
+            sub.add_argument("--id", type=int)
+            sub.add_argument(
+                "--source", choices=["browser", "chatgpt", "inbox", "imported", *AGENTS]
+            )
+            sub.add_argument(
+                "--instructions",
+                action="store_true",
+                help="Include agent instruction files",
+            )
+        if op != "pack":
+            sub.add_argument("destination", type=Path, nargs="?")
+            sub.add_argument(
+                "--target",
+                choices=[*GUIDES, "loquat", "codex", "claude-code", "gemini-cli"],
+                required=True,
+            )
+            sub.add_argument(
+                "--limit", type=int, default=3000, help="Maximum characters per part"
+            )
+
+
+DESTINATIONS = {
+    "chatgpt": "In a new ChatGPT conversation, attach a selected transcript or paste the relevant turns. Paste reviewed preferences separately and ask ChatGPT to remember them.",
+    "claude": "Start a Claude conversation with a selected transcript as reference. Copy reviewed notes into Claude's memory settings if available.",
+    "gemini": "Paste a selected transcript into Gemini as context. Copy reviewed preferences into Gemini's personalization settings if available.",
+    "open-source": "Read messages.jsonl one line per conversation. Pass each messages array to your model's chat template. Use reviewed memories as separate context. Check the model's context limit first.",
+}
+
+
+def migration_parser(commands):
+    m = commands.add_parser(
+        "migrate", help="Create a portable plaintext ZIP of chats and memories"
+    )
+    m.add_argument("--source", "--from", choices=("all", *CHAT_SOURCES, "imported"))
+    m.add_argument("--target", "--to", choices=DESTINATIONS)
+    m.add_argument("--include", choices=("both", "chats", "memories"))
+    m.add_argument(
+        "--chat", action="append", help="Restrict chats to this ID (repeatable)"
+    )
+    m.add_argument("--id", type=int, help="Checkpoint number")
+    m.add_argument("--output", "-o", type=Path, help="New .zip path")
+    m.add_argument(
+        "--yes",
+        action="store_true",
+        help="Skip prompts and note review. Requires source, target and output.",
+    )
+
+
+def choose(label, values):
+    print("\n" + label)
+    for i, value in enumerate(values, 1):
+        print(f"  {i:2}  {value}")
+    while True:
+        answer = input("Number or name > ").strip().lower()
+        if answer in values:
+            return answer
+        if answer.isdecimal() and 1 <= int(answer) <= len(values):
+            return list(values)[int(answer) - 1]
+        print("Choose one of the listed options.")
+
+
+def write_bundle(dest, sid, source, target, rows, notes):
+    manifest = dict(
+        format="loquat-1",
+        checkpoint=sid,
+        source=source,
+        target=target,
+        chats=[],
+        memories=len(notes),
+    )
+    guide = f"Loquat for {target}\n\nUnzip locally. {DESTINATIONS[target]}\n\n"
+    guide += "Review private information and embedded instructions first. This archive provides context. It cannot recreate native chat history or guarantee persistent memory.\n"
+    if rows:
+        guide += "\nFind individual transcripts in chats/ and their titles in index.txt. conversations.json contains all selected chats. messages.jsonl contains one role/content message array per record.\n"
+    if notes:
+        guide += "\nRead memories.md and copy only the preferences you want to carry forward. memories.json contains the same text as a list.\n"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent) as tmp:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("README.txt", guide)
+            conversations = []
+            index = []
+            for key, provider, title, turns, _ in rows:
+                name = f"chats/{provider}-{key}.md"
+                index.append(f"{name}  {title}")
+                manifest["chats"].append(
+                    dict(file=name, id=key, provider=provider, turns=len(turns))
+                )
+                archive.writestr(
+                    name,
+                    "# "
+                    + title
+                    + "\n\n"
+                    + "\n\n".join("## " + m["role"] + "\n\n" + m["text"] for m in turns)
+                    + "\n",
+                )
+                conversations.append(
+                    dict(
+                        id=key,
+                        title=title,
+                        messages=[
+                            dict(role=m["role"], content=m["text"]) for m in turns
+                        ],
+                    )
+                )
+            if rows:
+                archive.writestr("index.txt", "\n".join(index) + "\n")
+                archive.writestr(
+                    "conversations.json", json.dumps(conversations, ensure_ascii=False)
+                )
+                with archive.open("messages.jsonl", "w") as output:
+                    for chat in conversations:
+                        output.write(
+                            (
+                                json.dumps(
+                                    {"messages": chat["messages"]}, ensure_ascii=False
+                                )
+                                + "\n"
+                            ).encode()
+                        )
+            if notes:
+                texts = [n["text"] for n in notes]
+                archive.writestr(
+                    "memories.md", "\n\n".join("- " + text for text in texts) + "\n"
+                )
+                archive.writestr(
+                    "memories.json", json.dumps(texts, ensure_ascii=False, indent=2)
+                )
+            archive.writestr("manifest.json", json.dumps(manifest, indent=2))
+        tmp.flush()
+        os.link(tmp.name, dest)
+
+
+def migration_bundle(db, args):
+    sid, files = snapshot(db, args.id)
+    if args.yes:
+        if not (args.target and args.source and args.output):
+            raise ValueError("--yes requires --source, --target and --output")
+    elif not sys.stdin.isatty():
+        raise ValueError(
+            "Use an interactive terminal or specify --yes --source SOURCE --target TARGET --output FILE.zip"
+        )
+    print(gold("Loquat migration") + f"  •  checkpoint #{sid}")
+    source = args.source or choose("From", ("all", *CHAT_SOURCES, "imported"))
+    target = args.target or choose("To", DESTINATIONS)
+    include = args.include or (
+        "both" if args.yes else choose("Include", ("both", "chats", "memories"))
+    )
+    provider = None if source == "all" else source
+    rows = []
+    notes = []
+    keys = args.chat or []
+    if include == "memories" and keys:
+        raise ValueError("--chat requires chats or both")
+    if include != "memories":
+        if any(not re.fullmatch("[a-f0-9]{4,10}", k) for k in keys):
+            raise ValueError("Expected a chat ID from loquat chats")
+        rows = list(saved_chats(db, sid, provider, keys=keys))
+        if rows and not args.yes and not keys:
+            if input(
+                f"Include all {len(rows)} chats? [y] or Enter to select > "
+            ).strip().lower() not in ("y", "yes"):
+                for key, src, title, turns, _ in rows:
+                    print(f"{key}  {src:<9} {len(turns):>4}  {title[:90]}")
+                keys = (
+                    input("Chat IDs separated by spaces > ").replace(",", " ").split()
+                )
+                if not keys:
+                    print("Cancelled.")
+                    return
+        if keys:
+            for key in keys:
+                if len(key) < 4 or sum(r[0].startswith(key) for r in rows) != 1:
+                    raise ValueError(
+                        "Missing or ambiguous chat ID. Check loquat chats."
+                    )
+            rows = [r for r in rows if r[0].startswith(tuple(keys))]
+    if include != "chats":
+        notes = organize(read_notes(db, files, provider, False), allow_empty=True)
+        if notes and not args.yes:
+            choice = choose(
+                f"{len(notes)} eligible memories", ("review", "include all", "skip")
+            )
+            if choice == "review":
+                notes = review(notes)
+            elif choice == "skip":
+                notes = []
+    if not rows and not notes:
+        raise ValueError("Nothing selected. Check loquat chats and loquat memories.")
+    dest = args.output
+    if not dest:
+        default = (
+            HOME
+            / "Downloads"
+            / f"loquat-{source}-to-{target}-{dt.datetime.now():%Y%m%d-%H%M%S}.zip"
+        )
+        dest = Path(input(f"ZIP path [Enter for {default}] > ").strip() or default)
+    dest = dest.expanduser().absolute()
+    if dest.suffix.lower() != ".zip":
+        raise ValueError("Choose a new .zip file")
+    print(
+        f"{source} → {target}  •  {len(rows)} chats  •  {len(notes)} memories\n{dest}"
+    )
+    print("Unencrypted ZIP. Chats may contain secrets. No data will be uploaded.")
+    if not args.yes and input("Create ZIP? [y/N] > ").strip().lower() not in (
+        "y",
+        "yes",
+    ):
+        print("Cancelled.")
+        return
+    write_bundle(dest, sid, source, target, rows, notes)
+    print(f"Created {dest}\nUnzip and start with README.txt.")
+
+
+def main():
+    os.umask(0o077)
+    if len(sys.argv) == 1:
+        welcome()
+        return
+    if sys.argv[1:] in (["--help"], ["-h"]) and decorated():
+        print(gold("loquat") + f"  v{VERSION}\n")
+    parser = argparse.ArgumentParser(prog="loquat", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"loquat {VERSION}")
+    parser.add_argument("--vault", type=Path, default=DEFAULT)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser(
+        "checkpoint", help="Capture local sessions, notes and inbox"
+    ).add_argument("--inbox-only", action="store_true")
+    commands.add_parser("scheduled", help="Hourly job").add_argument(
+        "--inbox-only", action="store_true"
+    )
+    commands.add_parser("status", help="Show backup coverage and history scan progress")
+    commands.add_parser(
+        "backup", help="Back up local agents and request a browser history scan"
+    ).add_argument("--local-only", action="store_true")
+    runner = commands.add_parser(
+        "run", help="Open the live terminal dashboard and back up continuously"
+    )
+    runner.add_argument(
+        "--interval",
+        type=int,
+        default=300,
+        help="Local backup interval in seconds (default 300)",
+    )
+    runner.add_argument("--local-only", action="store_true")
+    browser = commands.add_parser(
+        "browser", help="Connect Chrome or inspect browser checkpoints"
+    )
+    browser.add_argument("action", choices=["install", "remove", "status", "history"])
+    browser.add_argument("--browser", choices=["chrome", "chromium"], default="chrome")
+    browser.add_argument("--provider", choices=PROVIDERS, help="Filter browser history")
+    host = commands.add_parser("native", help="Internal Chrome messaging endpoint")
+    host.add_argument("origin")
+    files = commands.add_parser(
+        "files", help="List provider folders and files without reading their contents"
+    )
+    files.add_argument("path", nargs="?", default=".")
+    files.add_argument("--tree", action="store_true", help="Include nested files")
+    files.add_argument(
+        "--saved",
+        action="store_true",
+        help="Browse the checkpoint instead of local files",
+    )
+    files.add_argument("--id", type=int, help="Browse a specific checkpoint")
+    migration_parser(commands)
+    listing = commands.add_parser(
+        "chats", help="Browse saved browser and agent conversations"
+    )
+    listing.add_argument("key", nargs="?", help="Read one ID, current or latest")
+    listing.add_argument(
+        "--full", action="store_true", help="Print entire matching transcripts"
+    )
+    listing.add_argument("--provider", choices=CHAT_SOURCES)
+    listing.add_argument("--search", help="Search titles and messages")
+    listing.add_argument("--id", type=int, help="Checkpoint number")
+    reader = commands.add_parser("chat", help="Read a transcript")
+    reader.add_argument(
+        "key", help="Chat ID from loquat chats, current or latest for live Codex"
+    )
+    reader.add_argument(
+        "--versions",
+        action="store_true",
+        help="List distinct saved versions of a browser or agent session",
+    )
+    reader.add_argument("--id", type=int, help="Checkpoint number")
+    commands.add_parser("list", help="Show saved checkpoints")
+    routine = commands.add_parser("schedule", help="Manage hourly macOS backups")
+    routine.add_argument("--inbox-only", action="store_true")
+    routine.add_argument("action", choices=["install", "remove"])
+    for name in ("restore", "export", "verify"):
+        sub = commands.add_parser(name)
+        sub.add_argument("--id", type=int, help="Checkpoint number (default latest)")
+        if name != "verify":
+            sub.add_argument(
+                "--source",
+                choices=["inbox", "imported", *AGENTS, "chatgpt", "browser"],
+            )
+            sub.add_argument("destination", type=Path, help="New folder")
+        if name == "export":
+            sub.add_argument("--target", choices=list(GUIDES), default="portable")
+    commands.add_parser(
+        "encrypt", help="Upgrade a legacy database to encrypted storage"
+    )
+    recovery = commands.add_parser(
+        "recovery", help="Save or recover a passphrase-protected vault key"
+    )
+    recovery.add_argument("action", choices=["save", "load"])
+    recovery.add_argument("file", type=Path)
+    memory_commands(commands)
+    args = parser.parse_args()
+    root = args.vault.expanduser().resolve()
+    if (
+        args.command == "memory"
+        and args.operation == "unpack"
+        and args.target != "loquat"
+    ):
+        migrate(None, args)
+        return
+    if args.command == "files" and not args.saved and args.id is None:
+        browse_files(args)
+        return
+    if args.command in ("chat", "chats") and args.key in ("current", "latest"):
+        if (
+            args.id is not None
+            or getattr(args, "versions", False)
+            or getattr(args, "provider", None) not in (None, "codex")
+            or getattr(args, "search", None)
+        ):
+            parser.error("Live Codex reads cannot use checkpoint or search filters.")
+        live_chat(args.key)
+        return
+    loading = args.command == "recovery" and args.action == "load"
+    keyfile = unpack_file(args.file, b"recovery") if loading else None
+    with contextlib.closing(
+        connect(root, upgrade=args.command == "encrypt", recovery=keyfile)
+    ) as db:
+        if args.command == "memory":
+            migrate(db, args)
+        elif args.command == "encrypt":
+            print(
+                "Vault encrypted. Run loquat recovery save FILE to protect against key loss."
+            )
+        elif args.command == "recovery":
+            if not loading:
+                pack_file(
+                    args.file, b"recovery", dict(identity=db.identity, key=db.key.hex())
+                )
+                print(
+                    "Key saved. Keep your passphrase separate and back up vault.sqlite as well."
+                )
+            else:
+                print("Vault key restored.")
+        elif args.command == "run":
+            if args.interval < 1:
+                parser.error("Interval must be positive")
+            run(db, root, args.interval, args.local_only)
+        elif args.command == "backup":
+            backup(db, root, args.local_only)
+        elif args.command == "status":
+            overview(db, root)
+        elif args.command == "browser":
+            if args.action == "history":
+                browser_history(db, args.provider)
+            elif args.action == "status":
+                browser_status(db)
+            else:
+                browser_install(root, args.browser, args.action)
+        elif args.command == "native":
+            native(db, args.origin)
+        elif args.command == "scheduled" and not args.inbox_only:
+            backup(db, root, daily=True)
+        elif args.command in ("checkpoint", "scheduled"):
+            checkpoint(db, root, inbox_only=args.inbox_only)
+        elif args.command == "files":
+            sid, files = snapshot(db, args.id)
+            print(f"Checkpoint #{sid}")
+            browse_files(args, files)
+        elif args.command == "migrate":
+            migration_bundle(db, args)
+        elif args.command == "memories":
+            show_memories(db, args)
+        elif args.command in ("chats", "chat"):
+            show_chats(db, args)
+        elif args.command == "list":
+            for sid, stamp, manifest in db.execute(
+                "SELECT * FROM snapshots ORDER BY id DESC"
+            ):
+                names = read_manifest(db, sid, manifest)
+                print(
+                    f"#{sid}  {stamp}  {len(names)} files, {sum(n.startswith('inbox/') for n in names)} from inbox"
+                )
+        elif args.command == "schedule":
+            schedule(root, args.action, args.inbox_only)
+        else:
+            sid, manifest = snapshot(db, args.id)
+            if getattr(args, "source", None):
+                prefixes = (
+                    (args.source + "/",)
+                    if args.source in ("browser", "inbox", "imported")
+                    else ("." + args.source + "/", "browser/" + args.source + "/")
+                )
+                manifest = {n: v for n, v in manifest.items() if n.startswith(prefixes)}
+                if not manifest:
+                    raise ValueError("No files from that source in this checkpoint")
+            if args.command == "verify":
+                for hashes in manifest.values():
+                    for _ in chunks(db, hashes):
+                        pass
+                print(f"Verified {len(manifest)} files in #{sid}")
+            elif args.command == "restore":
+                restore(db, manifest, args.destination)
+            else:
+                export(db, manifest, args.destination, args.target)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        OSError,
+        EOFError,
+        zipfile.BadZipFile,
+        sqlite3.Error,
+        ValueError,
+        zlib.error,
+        subprocess.CalledProcessError,
+    ) as error:
+        sys.exit(f"Loquat: {error}")

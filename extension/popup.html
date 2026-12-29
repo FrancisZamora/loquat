@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>Loquat</title>
+  <link rel="stylesheet" href="popup.css" />
+  <header>
+    <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+      <circle cx="16" cy="16" r="16" fill="#d4ef95" />
+      <path
+        d="M7 17a9 9 0 1 0 3-8l-3 3m0-6v6h6M16 10v6l4 2"
+        fill="none"
+        stroke="#123c33"
+        stroke-width="2.1"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+    </svg>
+    <h1>Loquat</h1>
+    <button id="retry">Retry sync</button>
+  </header>
+  <main>
+    <div id="status" role="status">Checking the local vault…</div>
+    <p id="warning" role="alert" hidden></p>
+    <section id="providers" aria-label="Automatic capture"></section>
+    <div id="page">
+      Open a supported chat or memory panel to check coverage.
+    </div>
+    <button id="scan">Scan existing history</button>
+    <div id="progress" role="status"></div>
+    <footer>
+      Only displayed text is captured. Pausing stops new saves. Pending saves
+      still sync.
+    </footer>
+  </main>
+  <script src="popup.js"></script>
+</html>

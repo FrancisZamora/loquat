@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Loquat",
+  "version": "0.4.2",
+  "minimum_chrome_version": "120",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuczxng8nAtOoMpkWBelPwT7X6lGzK2BE8O0IRxWambnfaB0f/2F1idrIIyO8x2k/J/NiucX4lTqbWxpWj1wXYQFVlV3IeZ0LdXN1ltKONqUZhW/cGm+lBPZ9YKbw8jYJcB8HgUTQgH32XHEznhjkq6tWTG593pKy4UbKkOpMnqAQDhub5RQe/6tx0n+IrXBAySSA2KfSiS41L6EfcNPC62mxXnDkTt7K7/swWum6gfLUAruz+mK/jONX3IaKjhY7lNz1JQ8iuN/N2Gd0k3TEVRux/C5y8CMExBmFulAUedgrU3PdfVxkCwQJ8eYHHCF8PdCuq2OnITaXVROCmf1mwwIDAQAB",
+  "description": "Save displayed chats and memory notes from Claude, ChatGPT and Gemini to your local Loquat vault.",
+  "permissions": ["nativeMessaging", "storage", "alarms", "unlimitedStorage"],
+  "incognito": "not_allowed",
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Loquat"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://claude.ai/*",
+        "https://chatgpt.com/*",
+        "https://gemini.google.com/*"
+      ],
+      "js": ["capture.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
