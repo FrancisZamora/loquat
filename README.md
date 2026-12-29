@@ -11,14 +11,28 @@
     █████████████                    ██
     █████████████
      ▀█████████▀     Your AI history, yours to keep.
-       ▀▀███▀▀       v0.5.0
+       ▀▀███▀▀       v0.6.0
 ```
 
 **Back up your AI conversations and memories to an encrypted vault on your computer.** Search across providers, recover an earlier version of a chat, or carry selected context into a new tool.
 
 Loquat works with Claude, ChatGPT and Gemini through an optional Chrome extension. It also reads local sessions from Claude Code, Codex, Gemini CLI, Pi and Copilot CLI. No Loquat account or hosted service is required.
 
-## Install on Apple silicon Macs
+## Install
+
+### Windows 10 and 11 (x64)
+
+Download [Loquat for Windows](https://github.com/FrancisZamora/loquat/releases/download/v0.6.0/loquat-windows-x64.zip). Extract the full ZIP to a permanent location. Open the extracted `loquat` folder in Windows Terminal and run these PowerShell commands.
+
+```powershell
+.\loquat.exe --version
+.\loquat.exe backup --local-only
+.\loquat.exe status
+```
+
+Keep `loquat.exe`, `_internal` and `extension` together. No Python installation is required. Add the extracted folder to your user Path to use `loquat` from any terminal, or replace `loquat` with `.\loquat.exe` in the examples. The executable is unsigned. Compare the ZIP's SHA-256 with the [release checksums](https://github.com/FrancisZamora/loquat/releases/tag/v0.6.0) before running it.
+
+### macOS (Intel and Apple silicon)
 
 Review the [formula](https://github.com/FrancisZamora/homebrew-loquat/blob/main/Formula/loquat.rb) before trusting it. Skip the first line if your Homebrew version has no `trust` command.
 
@@ -50,7 +64,7 @@ For browser conversations, run `loquat browser install`, then [load the extensio
 | Read a transcript | `loquat chat ID` |
 | Find an earlier capture | `loquat chat ID --versions` |
 | Browse checkpoint files | `loquat files --saved --tree` |
-| Schedule hourly backups on macOS | `loquat schedule install` |
+| Schedule hourly backups on Windows or macOS | `loquat schedule install` |
 | Package selected chats and memories | `loquat migrate` |
 
 The [migration wizard](#migration-wizard) creates a **plaintext ZIP** with Markdown and JSON files you can review and share. You choose what to copy into the destination. Loquat does not upload the archive or rebuild a provider’s native sidebar.
@@ -63,7 +77,7 @@ Use Python 3.10+ on macOS or Linux. The browser extension requires Chrome or Chr
 git clone https://github.com/FrancisZamora/loquat.git
 cd loquat
 python3 -m venv .venv
-.venv/bin/python -m pip install cryptography
+.venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python loquat.py --help
 ```
 
@@ -82,7 +96,7 @@ If automatic detection is wrong, try `LOQUAT_COLOR=256 loquat` or `LOQUAT_COLOR=
 <details>
 <summary>Build a private Homebrew tap</summary>
 
-Run `./install-local.sh` from the unpacked source directory on a Mac with Homebrew, Python 3 and Git. The installer builds a local source archive and a file-backed Git tap under ~/.local/share/loquat, registers loquat/local and runs `brew install loquat`. No repository is published. Keep that directory for reinstalls. The installer downloads binary dependencies from PyPI and builds a private Python 3.13 environment in the formula. You can also use `python3 loquat.py` in place of `loquat` with cryptography installed in your Python environment.
+Run `./install-local.sh` from the unpacked source directory on a Mac with Homebrew, Python 3 and Git. The installer builds a local source archive and a file-backed Git tap under ~/.local/share/loquat, registers loquat/local and runs `brew install loquat`. No repository is published. Keep that directory for reinstalls. The installer downloads binary dependencies from PyPI and builds a private Python 3.13 environment in the formula. You can also use `python3 loquat.py` in place of `loquat` after installing the requirements.
 
 </details>
 
@@ -90,13 +104,13 @@ Run `./install-local.sh` from the unpacked source directory on a Mac with Homebr
 
 Loquat encrypts compressed data blocks and snapshot manifests with AES-256-GCM. File paths are inside those manifests. An independent key derived with HKDF protects the deduplication index. Loquat still exposes database size, repeated blocks, timestamps, scan statistics and checkpoint counts. It does not detect deletion or rollback of the entire database.
 
-On macOS each vault gets a random key in the login Keychain. On Linux the key is a private file in ~/.config/loquat/keys. Setting LOQUAT_KEY_DIR explicitly selects a separate private file directory, including on macOS. Use that override consistently across all processes or leave it unset. Never store keys with the archive. These protections cannot stop a process with access to the unlocked user's key or a compromised browser profile.
+On Windows, Loquat uses DPAPI to protect the vault key under your Windows account in `%LOCALAPPDATA%\Loquat\keys`. The default vault is `%USERPROFILE%\.loquat`. On macOS each vault gets a random key in the login Keychain. On Linux the key is a private file in `~/.config/loquat/keys`. Setting `LOQUAT_KEY_DIR` explicitly selects a separate key file directory. Windows still uses DPAPI with this override. Use that override consistently across all processes or leave it unset. Never store keys with the archive. These protections cannot stop a process with access to the unlocked user's key or a compromised browser profile.
 
 **Save a recovery key before relying on your vault.** The key alone cannot restore conversations. Keep a copy of the idle vault.sqlite as well. Recovery files and portable memory bundles use separate passphrases, scrypt (N=131072, r=8, p=1), fresh salts and AES-256-GCM. Use long unique passphrases and store them separately. A forgotten passphrase cannot be reset without access to the original key or vault.
 
 ```sh
 loquat recovery save ~/loquat-recovery.lq
-# On another Mac, first copy the encrypted vault.sqlite to ~/.loquat/
+# On the new computer, first copy the idle vault.sqlite to ~/.loquat/
 loquat recovery load ~/loquat-recovery.lq
 loquat verify
 ```
@@ -141,11 +155,13 @@ loquat status
 loquat run
 ```
 
-Open chrome://extensions in your regular browser profile, enable Developer mode and choose **Load unpacked**. Pick the extension directory printed by browser install. Use one profile. For Chromium use `loquat browser install --browser chromium`. Sign in to the providers you want. The popup switches enable or pause each provider. The extension runs only on claude.ai, chatgpt.com and gemini.google.com, outside incognito.
+On Windows, use the packaged executable and the default vault for browser capture. Registration is per user. If you move the package, run `loquat browser install` again and reload the extension.
+
+Open `chrome://extensions` in your regular browser profile, enable Developer mode and choose **Load unpacked**. Pick the extension directory printed by browser install. Use one profile. For Chromium use `loquat browser install --browser chromium`. Sign in to the providers you want. The popup switches enable or pause each provider. The extension runs only on claude.ai, chatgpt.com and gemini.google.com, outside incognito.
 
 - **backup** captures local files immediately and queues a history scan. Keep Chrome running. The extension checks the local native host every minute. You can also use **Scan existing history** in the popup. Repeated requests reuse an active job. Use **backup --local-only** for agent files alone.
 - **run** starts with a backup and refreshes the terminal dashboard. Press b to back up, v to verify or q to exit. The local interval defaults to 300 seconds. Change it with `loquat run --interval 900`. Automatic browser rescans run daily. Use --local-only to skip browser requests. Quitting leaves the queued browser job intact.
-- **schedule install** adds an hourly macOS LaunchAgent that also requests a daily scan. Check ~/.loquat/routine.log and errors.log. **schedule remove** unloads it. After upgrades reinstall the agent and native host and reload the extension.
+- **schedule install** creates an hourly job in Windows Task Scheduler or macOS LaunchAgents and requests a daily browser scan. On Windows the task runs while you are signed in. On macOS check `~/.loquat/routine.log` and `errors.log`. Use `loquat schedule remove` before reinstalling the job after an upgrade. Re-register the native host and reload the extension if its location changes.
 - **status** separates local file counts, browser records in the vault and the latest scan results. A finished scan means the discovered list was processed. Compare counts with the account. A missing memory result means no recognized memory text was confirmed in that pass. Pausing a provider skips remaining items. Resume and start a new scan to try again.
 
 ## Coverage and privacy
@@ -223,7 +239,7 @@ If Loquat reports **Legacy database**, follow the [vault upgrade guide](docs/leg
 
 ## Tests
 
-[CI](https://github.com/FrancisZamora/loquat/actions/workflows/ci.yml) checks the CLI on Linux and macOS and tests the extension in Chromium with synthetic provider pages. No provider account is required. Live site layouts may differ.
+[CI](https://github.com/FrancisZamora/loquat/actions/workflows/ci.yml) checks the CLI on Linux, Windows x64 and both Mac architectures and tests the extension in Chromium with synthetic provider pages. No provider account is required. Live site layouts may differ.
 
 From the [source checkout](#run-from-source), run the Python suite first. The browser test also requires Node.js and npm.
 

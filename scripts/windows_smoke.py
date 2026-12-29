@@ -23,8 +23,13 @@ with tempfile.TemporaryDirectory(prefix="Loquat test ") as temp:
     inbox = home / ".loquat/inbox"
     inbox.mkdir(parents=True)
     (inbox / "memory.md").write_text("Use metric units.", encoding="utf8")
+    assert b"loquat 0.6.0" in cli("--version")
     cli("backup", "--local-only")
     cli("verify")
+    cli("restore", "restored")
+    assert (home / "restored/inbox/memory.md").read_bytes() == (
+        inbox / "memory.md"
+    ).read_bytes()
     assert b"Use metric" in cli("memories", "--full")
     cli("migrate", "--from", "inbox", "--to", "claude", "--yes", "-o", "test.zip")
     assert (home / "test.zip").is_file()

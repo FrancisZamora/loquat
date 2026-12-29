@@ -1289,7 +1289,7 @@ def show_chats(db, args):
 def browse_files(args, files=None):
     folder = Path(args.path)
     if (
-        folder.is_absolute()
+        folder.anchor
         or ".." in folder.parts
         or (folder.parts and folder.parts[0] not in FOLDERS)
     ):
@@ -1677,21 +1677,20 @@ def run(db, root, interval, local_only):
                 key = sys.stdin.read(1).lower()
             else:
                 continue
-            if key in ("q", "", "b", "v"):
-                if key in ("q", ""):
-                    break
-                if key == "b":
-                    deadline = 0
-                    force = True
-                if key == "v":
-                    try:
-                        sid, files = snapshot(db, None)
-                        for hashes in files.values():
-                            for _ in chunks(db, hashes):
-                                pass
-                        result = f"Verified checkpoint #{sid}"
-                    except (ValueError, zlib.error) as exc:
-                        result = str(exc)
+            if key in ("q", ""):
+                break
+            if key == "b":
+                deadline = 0
+                force = True
+            if key == "v":
+                try:
+                    sid, files = snapshot(db, None)
+                    for hashes in files.values():
+                        for _ in chunks(db, hashes):
+                            pass
+                    result = f"Verified checkpoint #{sid}"
+                except (ValueError, zlib.error) as exc:
+                    result = str(exc)
     except KeyboardInterrupt:
         pass
     finally:

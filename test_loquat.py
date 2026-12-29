@@ -134,6 +134,23 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(len(rows), 5)
         self.assertIn("invalid line", (self.home / "out/README.txt").read_text())
 
+    def test_windows_schedule(self):
+        with (
+            patch.object(r.sys, "platform", "win32"),
+            patch.object(r.sys, "frozen", True, create=True),
+            patch.object(r.sys, "executable", "C:/Loquat CLI/loquat.exe"),
+            patch.dict(r.os.environ, {"SystemRoot": "C:/Windows"}),
+            patch.object(r.subprocess, "run") as run,
+        ):
+            r.schedule(self.home / "my vault", "install", True)
+            args = run.call_args.args[0]
+            self.assertIn("HOURLY", args)
+            self.assertIn("/IT", args)
+            self.assertIn('"C:/Loquat CLI/loquat.exe" --vault "', args[-1])
+            self.assertTrue(args[-1].endswith('my vault" scheduled --inbox-only'))
+            r.schedule(self.home / "my vault", "remove")
+            self.assertIn("/Delete", run.call_args.args[0])
+
     @unittest.skipIf(r.os.name == "nt", "launchd only")
     def test_schedule(self):
         with (
