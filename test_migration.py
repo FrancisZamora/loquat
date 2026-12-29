@@ -96,7 +96,7 @@ class MigrationTest(unittest.TestCase):
         self.assertIn("auth.json", self.cli("files", ".chatgpt"))
         self.assertNotIn("auth.json", self.cli("files", "--saved", "--tree"))
         self.assertIn("conversations.json", self.cli("files", ".chatgpt", "--saved"))
-        (self.home / ".chatgpt/link").symlink_to(self.root)
+        (self.home / ".chatgpt/link").symlink_to(self.root, target_is_directory=True)
         for path in (".chatgpt/link", ".chatgpt/../vault", "/"):
             with self.assertRaises(ValueError):
                 self.cli("files", path)
@@ -130,7 +130,8 @@ class MigrationTest(unittest.TestCase):
                 len([x for x in z.namelist() if x.startswith("chats/")]), 1
             )
             self.assertFalse(any(b"hidden" in z.read(n) for n in z.namelist()))
-        self.assertEqual(self.dest.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(self.dest.stat().st_mode & 0o777, 0o600)
 
     def test_no_overwrite_or_unrequested_chats(self):
         args = (

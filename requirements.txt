@@ -1,0 +1,2 @@
+pycryptodomex==3.24.2
+pywin32==312; sys_platform == 'win32'

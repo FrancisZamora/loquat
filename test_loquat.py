@@ -134,6 +134,7 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(len(rows), 5)
         self.assertIn("invalid line", (self.home / "out/README.txt").read_text())
 
+    @unittest.skipIf(r.os.name == "nt", "launchd only")
     def test_schedule(self):
         with (
             patch.object(r, "HOME", self.home),

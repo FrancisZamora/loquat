@@ -5,13 +5,13 @@ export LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 LC_CTYPE=en_US.UTF-8
 cd "$(dirname "$0")"
 base="$HOME/.local/share/loquat"
 tap="$base/homebrew-local"
-version=0.5.0
+version=0.6.0
 mkdir -p "$tap/Formula"
 archive="$base/loquat-$version.tar.gz"
 python="$(brew --prefix)/opt/python@3.13/bin/python3.13"
 if [ ! -x "$python" ]; then brew install python@3.13; fi
 stage=$(mktemp -d)
-"$python" -I -m pip download --disable-pip-version-check --only-binary=:all: --dest "$stage/wheels" "cryptography==51.0.1"
+"$python" -I -m pip download --disable-pip-version-check --only-binary=:all: --dest "$stage/wheels" "pycryptodomex==3.24.2"
 COPYFILE_DISABLE=1 tar -czf "$archive" loquat.py LICENSE README.md extension/manifest.json extension/*.js extension/popup.html extension/popup.css -C "$stage" wheels
 sha=$(shasum -a 256 "$archive" | cut -d' ' -f1)
 url=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().as_uri())' "$archive")
@@ -28,7 +28,7 @@ class Loquat < Formula
   def install
     python = Formula["python@3.13"].opt_bin/"python3.13"
     system python, "-m", "venv", libexec/"runtime"
-    system libexec/"runtime/bin/python", "-m", "pip", "install", "--no-index", "--find-links=wheels", "cryptography==51.0.1"
+    system libexec/"runtime/bin/python", "-m", "pip", "install", "--no-index", "--find-links=wheels", "pycryptodomex==3.24.2"
     libexec.install "loquat.py", "extension"
     (bin/"loquat").write <<~SCRIPT
       #!/bin/sh

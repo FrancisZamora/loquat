@@ -7,11 +7,9 @@ import datetime as dt
 import hashlib
 import hmac
 import getpass
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives import hashes as crypto_hashes
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+from Cryptodome.Cipher import AES
+from Cryptodome.Hash import SHA256
+from Cryptodome.Protocol.KDF import HKDF, scrypt
 import io
 import json
 import os
@@ -94,25 +92,27 @@ class Vault(sqlite3.Connection):
     def index_key(self):
         if not hasattr(self, "_index_key"):
             self._index_key = HKDF(
-                algorithm=crypto_hashes.SHA256(),
-                length=32,
-                salt=None,
-                info=b"loquat/block-index/v1",
-            ).derive(self.key)
+                self.key, 32, b"", SHA256, context=b"loquat/block-index/v1"
+            )
         return self._index_key
 
 
 def protect(key, plain, context):
     nonce = os.urandom(12)
-    return nonce + AESGCM(key).encrypt(nonce, plain, context)
+    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
+    cipher.update(context)
+    data, tag = cipher.encrypt_and_digest(plain)
+    return nonce + data + tag
 
 
 def unprotect(key, blob, context):
     if not isinstance(blob, bytes) or len(blob) < 28:
         raise ValueError("Invalid encrypted record")
     try:
-        return AESGCM(key).decrypt(blob[:12], blob[12:], context)
-    except InvalidTag:
+        cipher = AES.new(key, AES.MODE_GCM, nonce=blob[:12])
+        cipher.update(context)
+        return cipher.decrypt_and_verify(blob[12:-16], blob[-16:])
+    except ValueError:
         raise ValueError(
             "Authentication failed. Check the passphrase, key or file integrity."
         ) from None
@@ -162,6 +162,41 @@ def local_key(identity, create=None):
         raise ValueError(
             f"Keychain error {status}. Unlock the login keychain or use loquat recovery load for a missing key."
         )
+    if sys.platform == "win32":
+        import win32crypt
+        import pywintypes
+
+        folder = (
+            Path(directory)
+            if directory
+            else Path(os.environ["LOCALAPPDATA"]) / "Loquat" / "keys"
+        )
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / identity
+        if folder.is_symlink() or path.is_symlink():
+            raise ValueError("Unsafe vault key path")
+        try:
+            if create is not None:
+                protected = win32crypt.CryptProtectData(
+                    create, "Loquat", None, None, None, 1
+                )
+                with path.open("xb") as output:
+                    output.write(protected)
+                return create
+            if not path.exists():
+                raise ValueError(
+                    "Vault key missing. Use loquat recovery load with your recovery file."
+                )
+            key = win32crypt.CryptUnprotectData(path.read_bytes(), None, None, None, 1)[
+                1
+            ]
+        except pywintypes.error as exc:
+            raise ValueError(
+                "Authentication failed. Windows could not access the vault key."
+            ) from exc
+        if len(key) != 32:
+            raise ValueError("Invalid vault key")
+        return key
     folder = Path(directory) if directory else HOME / ".config/loquat/keys"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if (
@@ -208,7 +243,7 @@ def passphrase(confirm=False):
 
 
 def portable_key(password, salt):
-    return Scrypt(salt=salt, length=32, n=2**17, r=8, p=1).derive(password)
+    return scrypt(password, salt, 32, N=2**17, r=8, p=1)
 
 
 def pack_file(path, purpose, content):
@@ -325,7 +360,7 @@ def connect(root, *, upgrade=False, recovery=None):
                     "CREATE TABLE snapshots(id INTEGER PRIMARY KEY,created TEXT,manifest BLOB)"
                 )
                 db.identity = os.urandom(16).hex()
-                db.key = AESGCM.generate_key(bit_length=256)
+                db.key = os.urandom(32)
                 if legacy:
                     encrypt_legacy(db)
                 local_key(db.identity, db.key)
@@ -348,7 +383,45 @@ ORIGIN = "chrome-extension://llfjkkbfmifbpjmiinflhiomppmpclok/"
 PROVIDERS = ("claude", "chatgpt", "gemini")
 
 
+def windows_browser(root, browser, action):
+    import winreg
+
+    product = {"chrome": r"Google\Chrome", "chromium": "Chromium"}[browser]
+    entry = rf"Software\{product}\NativeMessagingHosts\{HOST}"
+    path = root / (HOST + ".json")
+    if action == "remove":
+        with contextlib.suppress(FileNotFoundError):
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, entry)
+        print("Browser connection removed. Vault retained.")
+        return
+    if not getattr(sys, "frozen", False):
+        raise ValueError("Use the Windows release of loquat.exe to register Chrome.")
+    if root != DEFAULT:
+        raise ValueError(
+            "The Windows browser host uses the default vault. Omit --vault."
+        )
+    path.write_text(
+        json.dumps(
+            dict(
+                name=HOST,
+                description="Loquat local vault",
+                path=sys.executable,
+                type="stdio",
+                allowed_origins=[ORIGIN],
+            )
+        ),
+        encoding="utf-8",
+    )
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, entry) as key:
+        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(path))
+    print(
+        f"Registered {path}\nLoad unpacked in chrome://extensions and select {Path(sys.executable).parent / 'extension'}"
+    )
+
+
 def browser_install(root, browser, action):
+    if sys.platform == "win32":
+        return windows_browser(root, browser, action)
     if sys.platform == "darwin":
         base = (
             HOME
@@ -605,7 +678,20 @@ def restore(db, manifest, dest):
     dest.mkdir(parents=True, exist_ok=False)
     for name, hashes in manifest.items():
         path = dest / name
-        if Path(name).is_absolute() or ".." in Path(name).parts:
+        if (
+            Path(name).anchor
+            or ".." in Path(name).parts
+            or (
+                os.name == "nt"
+                and (
+                    ":" in name
+                    or any(
+                        part.endswith((" ", ".")) or Path(part).is_reserved()
+                        for part in Path(name).parts
+                    )
+                )
+            )
+        ):
             raise ValueError("Invalid archive path")
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("xb") as out:
@@ -872,6 +958,33 @@ def export(db, manifest, dest, target):
 
 
 def schedule(root, action, inbox_only=False):
+    if sys.platform == "win32":
+        task = str(Path(os.environ["SystemRoot"]) / "System32/schtasks.exe")
+        name = "Loquat hourly backup"
+        if action == "remove":
+            subprocess.run([task, "/Delete", "/TN", name, "/F"], check=True)
+            return
+        command = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            command.append(str(Path(__file__).resolve()))
+        command += ["--vault", str(root), "scheduled"]
+        if inbox_only:
+            command.append("--inbox-only")
+        subprocess.run(
+            [
+                task,
+                "/Create",
+                "/TN",
+                name,
+                "/SC",
+                "HOURLY",
+                "/IT",
+                "/TR",
+                subprocess.list2cmdline(command),
+            ],
+            check=True,
+        )
+        return
     if sys.platform != "darwin":
         raise ValueError("Use cron on Linux. See README.")
     path = HOME / "Library/LaunchAgents" / (AGENT + ".plist")
@@ -1300,7 +1413,7 @@ def backup(db, root, local_only=False, daily=False):
     checkpoint(db, root)
 
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 # One terminal cell holds two square pixels. Dots leave the terminal background visible.
 PALETTE = {
     "g": "F5A623",
@@ -1520,7 +1633,11 @@ def run(db, root, interval, local_only):
     deadline = 0
     result = ""
     force = True
-    if interactive:
+    if interactive and sys.platform == "win32":
+        import msvcrt
+
+        print("\033[?1049h\033[?25l", end="")
+    elif interactive:
         import termios
         import tty
 
@@ -1545,8 +1662,22 @@ def run(db, root, interval, local_only):
                 time.sleep(max(0, deadline - time.monotonic()))
                 continue
             dashboard(db, root, result, max(0, int(deadline - time.monotonic())))
-            if select.select([sys.stdin], [], [], 1)[0]:
+            if sys.platform == "win32":
+                for _ in range(10):
+                    if msvcrt.kbhit():
+                        break
+                    time.sleep(0.1)
+                else:
+                    continue
+                key = msvcrt.getwch().lower()
+                if key in ("\x00", "\xe0"):
+                    msvcrt.getwch()
+                    continue
+            elif select.select([sys.stdin], [], [], 1)[0]:
                 key = sys.stdin.read(1).lower()
+            else:
+                continue
+            if key in ("q", "", "b", "v"):
                 if key in ("q", ""):
                     break
                 if key == "b":
@@ -1565,7 +1696,8 @@ def run(db, root, interval, local_only):
         pass
     finally:
         if interactive:
-            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, original)
+            if sys.platform != "win32":
+                termios.tcsetattr(sys.stdin, termios.TCSADRAIN, original)
             print("\033[?25h\033[?1049l", end="", flush=True)
 
 
@@ -1992,7 +2124,9 @@ def write_bundle(dest, sid, source, target, rows, notes):
     if notes:
         guide += "\nRead memories.md and copy only the preferences you want to carry forward. memories.json contains the same text as a list.\n"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=dest.parent) as tmp:
+    with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+        tmp = Path(folder) / "transfer.zip"
+        tmp.touch(mode=0o600, exist_ok=False)
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("README.txt", guide)
             conversations = []
@@ -2044,8 +2178,10 @@ def write_bundle(dest, sid, source, target, rows, notes):
                     "memories.json", json.dumps(texts, ensure_ascii=False, indent=2)
                 )
             archive.writestr("manifest.json", json.dumps(manifest, indent=2))
-        tmp.flush()
-        os.link(tmp.name, dest)
+        if os.name == "nt":
+            tmp.rename(dest)
+        else:
+            os.link(tmp, dest)
 
 
 def migration_bundle(db, args):
@@ -2131,6 +2267,27 @@ def migration_bundle(db, args):
 
 def main():
     os.umask(0o077)
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8")
+        if sys.stdout is sys.__stdout__ and sys.stdout.isatty():
+            import ctypes
+            import msvcrt
+
+            kernel = ctypes.windll.kernel32
+            handle = ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdout.fileno()))
+            mode = ctypes.c_uint()
+            if kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+                kernel.SetConsoleMode(handle, mode.value | 4)
+        if sys.argv[1:2] == [ORIGIN]:
+            import msvcrt
+
+            for stream in (sys.stdin, sys.stdout):
+                msvcrt.setmode(stream.fileno(), os.O_BINARY)
+            with contextlib.closing(connect(DEFAULT)) as db:
+                native(db, ORIGIN)
+            return
     if len(sys.argv) == 1:
         welcome()
         return
@@ -2201,7 +2358,9 @@ def main():
     )
     reader.add_argument("--id", type=int, help="Checkpoint number")
     commands.add_parser("list", help="Show saved checkpoints")
-    routine = commands.add_parser("schedule", help="Manage hourly macOS backups")
+    routine = commands.add_parser(
+        "schedule", help="Manage hourly macOS or Windows backups"
+    )
     routine.add_argument("--inbox-only", action="store_true")
     routine.add_argument("action", choices=["install", "remove"])
     for name in ("restore", "export", "verify"):

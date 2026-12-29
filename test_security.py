@@ -51,7 +51,10 @@ class VaultTests(unittest.TestCase):
     def test_no_key_replacement(self):
         db = self.stored()
         path = self.keys / db.identity
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        if os.name == "nt":
+            self.assertNotIn(db.key, path.read_bytes())
+        else:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         path.write_bytes(os.urandom(32))
         with self.assertRaisesRegex(ValueError, "Authentication"):
             l.connect(self.root)

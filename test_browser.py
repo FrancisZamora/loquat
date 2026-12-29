@@ -30,6 +30,7 @@ class BrowserTest(unittest.TestCase):
             provider="claude", kind="memory", id="saved", text="Use metric"
         )
 
+    @unittest.skipIf(os.name == "nt", "Windows tests the packaged host separately")
     def test_installed_bridge(self):
         def setup(action):
             subprocess.run(
