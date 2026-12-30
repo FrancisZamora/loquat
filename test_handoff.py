@@ -423,7 +423,7 @@ class HandoffTest(unittest.TestCase):
         out = self.cli("handoff", "--from", "antigravity", tty=False)
         self.assertEqual(out.count("Login fixed"), 1)
         self.assertNotIn("Sub task", out)
-        self.assertIn("antigravity terminal", out)
+        self.assertIn("Antigravity CLI", out)
         self.assertIn("~/project", out)
         self.cli("handoff", "latest", "--no-launch")
         text = self.written()
@@ -440,7 +440,7 @@ class HandoffTest(unittest.TestCase):
         self.backup()
         out = self.cli("chats", "--provider", "antigravity")
         self.assertIn("1 saved chats", out)
-        self.assertIn("antigravity desktop", out)
+        self.assertIn("Antigravity desktop app", out)
         shown = self.cli("chats", "--provider", "antigravity", "--subagents")
         self.assertIn("2 saved chats", shown)
         self.assertIn("1 saved chats", self.cli("chats", "--provider", "gemini"))
@@ -488,7 +488,7 @@ class HandoffTest(unittest.TestCase):
         self.add_gemini()
         self.backup()
         live = self.cli("chats", "latest", "--provider", "gemini")
-        self.assertIn("gemini terminal", live)
+        self.assertIn("Gemini CLI", live)
         self.assertIn("~/project", live)
         key = re.search(r"^([0-9a-f]{10})", live)[1]
         for text in (live, self.cli("chat", key)):
@@ -586,7 +586,7 @@ class HandoffTest(unittest.TestCase):
                 message("user", "From the app", "2026-07-01T10:00:00Z"),
             )
             out = self.cli("handoff", "latest", answers=["", ""])
-            self.assertIn("codex desktop", out)
+            self.assertIn("Codex desktop app", out)
             link = opened.call_args.args[1]
             self.assertTrue(link.startswith("claude://code/new?q=Continue%20a%20conv"))
 
@@ -638,7 +638,7 @@ class HandoffTest(unittest.TestCase):
             ),
         )
         out = self.cli("handoff", "latest", "--from", "claude", "--no-launch")
-        self.assertIn("claude desktop", out)
+        self.assertIn("Claude Desktop", out)
         second = Path(re.search(r"all of (.*?HANDOFF\.md)", self.copied[-1])[1])
         self.assertIn("earlier-1.md", second.read_text(encoding="utf8"))
         # The pasted prompt is not something the person asked for.

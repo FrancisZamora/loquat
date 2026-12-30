@@ -15,19 +15,19 @@ Desktop apps need Loquat 0.7.0 or later. Antigravity needs 0.8.0 or later.
 
 | Continue in | `--to` | How it opens |
 | --- | --- | --- |
-| Claude Code in the terminal | `claude` | Starts with the prompt |
+| Claude Code CLI | `claude` | Starts with the prompt |
 | Claude Desktop | `claude-desktop` | New Code session with the prompt filled in. Confirm the folder, then send |
-| Codex in the terminal | `codex` | Starts with the prompt |
+| Codex CLI | `codex` | Starts with the prompt |
 | Codex desktop app | `codex-desktop` | New chat with the prompt filled in. Send it |
 | Antigravity CLI | `antigravity` | Starts with the prompt |
 | Antigravity desktop app | `antigravity-desktop` | New conversation with the prompt filled in. Choose the project, then send it |
 
-Chats from the terminal and desktop versions of Claude Code, Codex and Antigravity can all be continued in any of these. In Claude Desktop, this means sessions in the Code tab.
+Chats from any of these apps can be continued in any other. In Claude Desktop, this means sessions in the Code tab.
 
 ## What it does
 
 1. Lists recent chats, newest first, with the time, folder and last messages. Sub-agent and automatic reviewer logs are left out where the agent marks them.
-2. Asks where to continue. Only agents found on your computer are listed, without the app the chat is already in. A Claude Desktop chat can go to Claude Code in the terminal, or to either version of Codex or Antigravity.
+2. Asks where to continue. Only agents found on your computer are listed, without the app the chat is already in. A Claude Desktop chat can go to the Claude Code CLI, or to the CLI or desktop app of Codex or Antigravity.
 3. Writes the chat to a new folder in `~/.loquat/handoffs`.
 4. Prints a prompt for the new agent and copies it to your clipboard. On Linux this needs `wl-copy`, `xclip` or `xsel`.
 5. Shows the program and folder, then offers to open it. Use `--no-launch` to skip this. Chats restored from the vault open in your current folder.

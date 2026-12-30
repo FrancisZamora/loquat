@@ -57,25 +57,29 @@ When an agent hits its limit, run `loquat handoff` and pick the chat.
 
 ```text
 $ loquat handoff
- 1  3f9c2d71ab  Today 6:31 PM  codex  99 messages  ~/code/trip-planner
+ 1  3f9c2d71ab  Today 6:31 PM  Codex CLI  99 messages  ~/code/trip-planner
     Chat  Build a trip planner
     You   it only runs on my Mac. we need to support Windows
     Agent Both Mac runners passed. I'll check the Windows build next.
     Ended You've hit your usage limit.
 
- 2  b81e05c4d6  Yesterday 5:56 PM  claude  12 messages  ~/code/website
+ 2  b81e05c4d6  Yesterday 5:56 PM  Claude Desktop  12 messages  ~/code/website
     Chat  Fix the signup form
     You   can you add a test for that?
     Agent Added a test for empty email addresses.
 
-Which chat? [1] >
+Which chat? [1] > 1
+
+Continue in
+  1  Claude Code CLI
+  2  Claude Desktop
+  3  Codex desktop app
+  4  Antigravity CLI
+  5  Antigravity desktop app
+Which one? [1] >
 ```
 
-Then choose where to continue. Loquat saves the conversation, copies a prompt to your clipboard and offers to open the new agent in the same folder. The agent recaps where things stopped and checks the next step with you.
-
-| | Continue from | Continue in |
-| --- | --- | --- |
-| Claude Code, Codex, Antigravity | Terminal and desktop | Terminal and desktop |
+The menu lists the agents installed on your computer, without the app the chat is already in. Loquat saves the conversation, copies a prompt to your clipboard and offers to open the new agent in the same folder. The agent recaps where things stopped and checks the next step with you.
 
 You can chain handoffs, such as Codex to Claude Desktop and back to Codex, and the earlier conversations come along. [How handoff works](docs/handoff.md).
 

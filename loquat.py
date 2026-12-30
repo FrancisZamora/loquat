@@ -1607,6 +1607,24 @@ def capture_times(db, sid, names):
     return found
 
 
+def app_name(provider, surface):
+    """Name the app a chat is in, with the same words as the handoff menu."""
+    for label, name, command in TARGETS.values():
+        if name == provider and surface == ("terminal" if command else "desktop"):
+            return label
+    names = {
+        "claude": "Claude",
+        "codex": "Codex",
+        "antigravity": "Antigravity",
+        "gemini": "Gemini CLI" if surface else "Gemini",
+        "chatgpt": "ChatGPT",
+        "pi": "Pi",
+        "copilot": "Copilot CLI",
+        "inbox": "Imported",
+    }
+    return names.get(provider, provider)
+
+
 def print_card(row, label, captured=None):
     """Show enough of a chat to recognize it: when, where and the last words."""
     _, provider, title, turns, _, info = row
@@ -1623,7 +1641,7 @@ def print_card(row, label, captured=None):
         x
         for x in (
             when,
-            " ".join(filter(None, (provider, info.get("surface")))),
+            app_name(provider, info.get("surface")),
             f"{len(turns)} message" + "s" * (len(turns) != 1),
             clean_note(str(folder)),
         )
@@ -1895,9 +1913,9 @@ def project_folder(row):
 HANDOFF_AGENTS = tuple(name for name in AGENTS if name != "gemini")
 # Each target: (label, provider, terminal command or None for a desktop app)
 TARGETS = {
-    "claude": ("Claude Code in the terminal", "claude", "claude"),
+    "claude": ("Claude Code CLI", "claude", "claude"),
     "claude-desktop": ("Claude Desktop", "claude", None),
-    "codex": ("Codex in the terminal", "codex", "codex"),
+    "codex": ("Codex CLI", "codex", "codex"),
     "codex-desktop": ("Codex desktop app", "codex", None),
     "antigravity": ("Antigravity CLI", "antigravity", "agy"),
     "antigravity-desktop": ("Antigravity desktop app", "antigravity", None),
