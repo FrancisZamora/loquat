@@ -1,8 +1,16 @@
+<div align="center">
+
+<img src="https://raw.githubusercontent.com/FrancisZamora/loquat/main/assets/loquat.svg" width="150" alt="A golden loquat with a green leaf">
+
 # Loquat
+
+**Your AI history, yours to keep.**
 
 [![CI](https://github.com/FrancisZamora/loquat/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FrancisZamora/loquat/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/FrancisZamora/loquat)](https://github.com/FrancisZamora/loquat/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/FrancisZamora/loquat)](LICENSE)
+
+</div>
 
 ```text
    ▄▄▄▄▄    ▄█▀
