@@ -18,9 +18,9 @@
 
 **Back up your AI chats to an encrypted vault on your computer, and pick up any of them in another agent.**
 
-- **Out of usage? Keep going.** Move a chat between Codex, Claude and Gemini CLI with its messages and command history.
+- **Out of usage? Keep going.** Move a chat between Codex and Claude, in the terminal or on desktop, with its messages and command history.
 - **Find the right chat.** See when each one ended, which folder it was in and the last thing you said.
-- **One vault for everything.** Claude Code, Codex, Gemini CLI, Pi and Copilot CLI, plus Claude, ChatGPT and Gemini in Chrome.
+- **One vault for everything.** Claude Code, Codex, Pi and Copilot CLI, plus Claude and ChatGPT in Chrome.
 - **Private by default.** AES-256-GCM encryption, no account and no hosted service.
 
 ## Install
@@ -49,7 +49,7 @@ loquat chats                 # browse them, newest first
 loquat handoff               # continue one in another agent
 ```
 
-To include Claude, ChatGPT and Gemini on the web, [set up the Chrome extension](docs/browser.md).
+To include Claude and ChatGPT on the web, [set up the Chrome extension](docs/browser.md).
 
 ## Switch agents mid-task
 
@@ -76,9 +76,8 @@ Then choose where to continue. Loquat saves the conversation, copies a prompt to
 | | Continue from | Continue in |
 | --- | --- | --- |
 | Claude Code, Codex | Terminal and desktop | Terminal and desktop |
-| Gemini CLI | Terminal | Terminal |
 
-You can chain handoffs, such as Codex to Claude Desktop to Gemini CLI, and the earlier conversations come along. [How handoff works](docs/handoff.md).
+You can chain handoffs, such as Codex to Claude Desktop and back to Codex, and the earlier conversations come along. [How handoff works](docs/handoff.md).
 
 ## Everyday commands
 
