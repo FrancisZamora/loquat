@@ -2661,6 +2661,9 @@ def gold(text):
     return prefix + text + "\033[0m" if prefix else text
 
 
+TAGLINE = ("Back up your AI chats.", "Pick up where you left off.")
+
+
 def banner(width, height):
     if (
         not decorated()
@@ -2684,8 +2687,7 @@ def banner(width, height):
         detail = [
             "",
             gold("loquat") + f"  v{VERSION}",
-            "Your AI history, yours to keep." if width >= 45 else "",
-            "",
+            *(TAGLINE if width >= 45 else ("", "")),
         ]
         return [
             ("  " + pic + "   " + line).rstrip()
@@ -2696,8 +2698,8 @@ def banner(width, height):
             "",
             *pixels(LETTERS, color),
             "",
-            "Your AI history, yours to keep.",
-            f"v{VERSION}",
+            TAGLINE[0],
+            f"{TAGLINE[1]}  v{VERSION}",
         ]
     else:
         right = [""] * 9

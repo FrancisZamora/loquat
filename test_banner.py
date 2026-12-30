@@ -32,7 +32,8 @@ class BannerTest(unittest.TestCase):
             self.assertIn("loquat run", output.getvalue())
             self.assertIn("loquat memories", output.getvalue())
             self.assertIn("Browse saved memories", output.getvalue())
-            self.assertIn("Your AI history, yours to keep.", output.getvalue())
+            for phrase in ("Back up your AI chats.", "Pick up where you left off."):
+                self.assertIn(phrase, output.getvalue())
 
     def test_mono_and_compact(self):
         with (
@@ -41,7 +42,9 @@ class BannerTest(unittest.TestCase):
         ):
             for width, height, size in [
                 (80, 24, 9),
+                (64, 24, 9),
                 (45, 12, 9),
+                (45, 6, 4),
                 (80, 6, 4),
                 (32, 20, 1),
             ]:
