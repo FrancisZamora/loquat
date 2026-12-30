@@ -11,7 +11,7 @@ loquat handoff 3f9c2d71ab --to claude       # a specific chat
 
 ## Where you can continue
 
-Desktop apps and the clipboard step need Loquat 0.7.0 or later. Antigravity arrives in the release after 0.7.1.
+Desktop apps need Loquat 0.7.0 or later. Antigravity needs 0.8.0 or later.
 
 | Continue in | `--to` | How it opens |
 | --- | --- | --- |

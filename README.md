@@ -13,7 +13,7 @@
     █████████████                    ██
     █████████████
      ▀█████████▀     Your AI history, yours to keep.
-       ▀▀███▀▀       v0.7.1
+       ▀▀███▀▀       v0.8.0
 ```
 
 **Back up your AI chats to an encrypted vault on your computer, and pick up any of them in another agent.**
@@ -78,8 +78,6 @@ Then choose where to continue. Loquat saves the conversation, copies a prompt to
 | Claude Code, Codex, Antigravity | Terminal and desktop | Terminal and desktop |
 
 You can chain handoffs, such as Codex to Claude Desktop and back to Codex, and the earlier conversations come along. [How handoff works](docs/handoff.md).
-
-> Antigravity arrives in the release after v0.7.1. To use it now, [run from source](docs/development.md#run-from-source).
 
 ## Everyday commands
 
