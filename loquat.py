@@ -2041,10 +2041,30 @@ MAC_APPS = {
 }
 
 
+def running_app(names):
+    """Find one of this user's running Mac apps, wherever it was started from."""
+    try:
+        listed = subprocess.run(
+            ["/bin/ps", "-xo", "comm="], capture_output=True, text=True, timeout=5
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for name in names:
+        for line in listed.splitlines():
+            base, found, rest = line.partition(f"/{name}/Contents/MacOS/")
+            if not found or not base.startswith("/") or "/" in rest:
+                continue
+            with contextlib.suppress(OSError):
+                if os.stat(line).st_uid in (0, os.getuid()):
+                    return f"{base}/{name}"
+    return None
+
+
 def desktop_app(provider, folder):
     """Find an installed desktop app, as a path on macOS or a link scheme elsewhere."""
     if sys.platform == "darwin":
-        return next(
+        # A second copy of an open app quits at once and loses the link.
+        return running_app(MAC_APPS[provider]) or next(
             (
                 str(place / app)
                 for app in MAC_APPS[provider]
@@ -2073,25 +2093,23 @@ def desktop_app(provider, folder):
 
 def desktop_link(provider, prompt, folder):
     """Build the documented link for a new session with the prompt filled in."""
+    if provider == "grok":
+        # Its documented prompt link did not fill in a chat when tried with 3.36.19.
+        return None
     base, text, place = {
         "claude": ("claude://code/new", "q", "folder"),
         "codex": ("codex://new", "prompt", "path"),
-        # This one finds an open window by its folder's name, not by path.
-        "grok": ("cursor://anysphere.cursor-deeplink/prompt", "text", "workspace"),
     }[provider]
-    query = {text: prompt, place: folder.name if provider == "grok" else str(folder)}
+    query = {text: prompt, place: str(folder)}
     return base + "?" + urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
 
 
 def open_desktop(app, link, folder):
     if sys.platform == "darwin":
-        if link.startswith("cursor:"):
-            # Its links cannot open a folder, so open that first and let it load.
-            if subprocess.call(["/usr/bin/open", "-a", app, str(folder)]) != 0:
-                return False
-            time.sleep(4)
-        command = ["/usr/bin/open", "-a", app, link]
+        command = ["/usr/bin/open", "-a", app, link or str(folder)]
         return subprocess.call(command) == 0
+    if not link:
+        return False
     if sys.platform == "win32":
         os.startfile(link)
         return True
@@ -2375,11 +2393,13 @@ def hand_off(root, args):
     if not command:
         link = desktop_link(kind, prompt, cwd)
         if not open_desktop(program, link, cwd):
-            print(f"Open {label} yourself and paste the prompt.")
-        else:
+            print(f"Open {where} in {label} yourself, then paste the prompt.")
+        elif link:
             print(
                 "Confirm the folder if asked, then send the prompt that is filled in."
             )
+        else:
+            print("Start a new chat there and paste the prompt.")
         return
     extra = {
         "claude": [prompt, "--add-dir", str(folder)],

@@ -513,6 +513,37 @@ class HandoffTest(unittest.TestCase):
             self.cli(*args, tty=False)
         return str(caught.exception)
 
+    @unittest.skipIf(sys.platform == "win32", "Mac process list")
+    def test_running_copy_of_an_app_is_preferred(self):
+        program = self.log("Installer/Grok Build.app/Contents/MacOS/Cursor", {})
+        inner = (
+            "/Applications/Grok Build.app/Contents/Frameworks/A.app/Contents/MacOS/A"
+        )
+        names = ("Grok Build.app",)
+        with patch.object(app.subprocess, "run") as run:
+            run.return_value.stdout = f"/sbin/launchd\n{inner}\n{program}\n"
+            self.assertEqual(app.running_app(names), str(program.parents[2]))
+            self.assertNotIn("a", run.call_args.args[0][1])
+            self.assertIsNone(app.running_app(("Claude.app",)))
+            with patch.object(app.os, "getuid", return_value=os.getuid() + 1):
+                self.assertIsNone(app.running_app(names))
+            run.side_effect = OSError
+            self.assertIsNone(app.running_app(names))
+
+    @unittest.skipUnless(sys.platform == "darwin", "Mac app")
+    def test_grok_desktop_opens_the_project_for_pasting(self):
+        with (
+            patch.object(
+                app, "desktop_app", return_value="/Applications/Grok Build.app"
+            ),
+            patch.object(app, "open_desktop", REAL["open_desktop"]),
+            patch.object(app.subprocess, "call", return_value=0) as call,
+        ):
+            out = self.cli("handoff", "latest", "--to", "grok-desktop", answers=[""])
+        self.assertEqual(call.call_args.args[0][-1], str(self.project))
+        self.assertEqual(len(self.copied), 1)
+        self.assertIn("paste the prompt", out)
+
     def test_unreadable_grok_database_does_not_hide_other_chats(self):
         path = app.grok_app_data()
         path.parent.mkdir(parents=True)
@@ -613,9 +644,7 @@ class HandoffTest(unittest.TestCase):
                         self.assertEqual(opened.call_args.args[0], "App")
                         link = opened.call_args.args[1]
                         scheme = link and link.split(":")[0]
-                        expected_scheme = dict(
-                            claude="claude", codex="codex", grok="cursor"
-                        )
+                        expected_scheme = dict(claude="claude", codex="codex")
                         self.assertEqual(scheme, expected_scheme.get(provider))
 
     def test_desktop_links_carry_prompt_and_folder(self):
@@ -625,7 +654,6 @@ class HandoffTest(unittest.TestCase):
         for provider, start, text, place in (
             ("claude", "claude://code/new?", "q", "folder"),
             ("codex", "codex://new?", "prompt", "path"),
-            ("grok", "cursor://anysphere.cursor-deeplink/prompt?", "text", "workspace"),
         ):
             link = app.desktop_link(provider, prompt, Path("/a b/c&d"))
             self.assertTrue(link.startswith(start))
@@ -633,8 +661,7 @@ class HandoffTest(unittest.TestCase):
             query = parse_qs(urlsplit(link).query)
             self.assertEqual(query[text], [prompt])
             folder = Path("/a b/c&d")
-            expected = folder.name if provider == "grok" else str(folder)
-            self.assertEqual(query[place], [expected])
+            self.assertEqual(query[place], [str(folder)])
 
     def test_menu_prefers_same_kind_of_app(self):
         apps = patch.object(app, "desktop_app", return_value="App")

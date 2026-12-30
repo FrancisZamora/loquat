@@ -20,7 +20,7 @@ Desktop apps and the clipboard step need Loquat 0.7.0 or later. Grok Build arriv
 | Codex in the terminal | `codex` | Starts with the prompt |
 | Codex desktop app | `codex-desktop` | New chat with the prompt filled in. Send it |
 | Grok Build in the terminal | `grok` | Starts with the prompt |
-| Grok Build desktop app | `grok-desktop` | On macOS the project folder opens, then the prompt is filled in. On Windows and Linux, open the folder first |
+| Grok Build desktop app | `grok-desktop` | On macOS your project opens and you paste the prompt into a new chat. On Windows and Linux, open the project yourself first |
 
 Chats from the terminal and desktop versions of Claude Code, Codex and Grok Build can all be continued in any of these. In Claude Desktop, this means sessions in the Code tab. The Grok Build app is the renamed Cursor, so recent Cursor chats are listed too. Its chats are read directly from the app for handoffs and are not included in backups.
 
