@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -12,6 +13,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import loquat as app
+
+
+REAL = {n: getattr(app, n) for n in ("copy_text", "desktop_app", "open_desktop")}
 
 
 def message(role, text, at):
@@ -43,7 +47,7 @@ class HandoffTest(unittest.TestCase):
             patch.object(app, "HOME", self.home),
             # Never touch the real clipboard or open a real app.
             patch.object(app, "copy_text", side_effect=self.copy),
-            patch.object(app, "desktop_app", side_effect=lambda provider: None),
+            patch.object(app, "desktop_app", side_effect=lambda provider, folder: None),
             patch.object(app, "open_desktop", side_effect=AssertionError("opened")),
             patch.dict(os.environ, {"LOQUAT_KEY_DIR": str(self.home / "keys")}),
         ):
@@ -132,7 +136,7 @@ class HandoffTest(unittest.TestCase):
             ),
         )
 
-    def copy(self, text):
+    def copy(self, text, folder):
         self.copied.append(text)
         return True
 
@@ -452,7 +456,11 @@ class HandoffTest(unittest.TestCase):
                         self.assertIn(prompt, call.call_args.args[0])
                     else:
                         call.assert_not_called()
-                        self.assertEqual(opened.call_args.args[:2], (provider, "App"))
+                        self.assertEqual(opened.call_args.args[0], "App")
+                        link = opened.call_args.args[1]
+                        scheme = link and link.split(":")[0]
+                        expected_scheme = dict(claude="claude", codex="codex")
+                        self.assertEqual(scheme, expected_scheme.get(provider))
 
     def test_desktop_links_carry_prompt_and_folder(self):
         from urllib.parse import parse_qs, urlsplit
@@ -489,8 +497,8 @@ class HandoffTest(unittest.TestCase):
             )
             out = self.cli("handoff", "latest", answers=["", ""])
             self.assertIn("codex desktop", out)
-            self.assertEqual(opened.call_args.args[0], "claude")
-            self.assertIn("q=Continue%20a%20conversation", opened.call_args.args[2])
+            link = opened.call_args.args[1]
+            self.assertTrue(link.startswith("claude://code/new?q=Continue%20a%20conv"))
 
     def test_chain_keeps_earlier_conversations(self):
         """Codex terminal to Claude Desktop to Gemini CLI to Codex."""
@@ -540,6 +548,34 @@ class HandoffTest(unittest.TestCase):
         for number, words in ((1, "Tests passed"), (2, "Claude recap")):
             earlier = (third / f"earlier-{number}.md").read_text(encoding="utf8")
             self.assertIn(words, earlier)
+
+    def test_logs_cannot_pose_as_loquat_details(self):
+        fake = dict(
+            type="loquat-details",
+            details=dict(surface="\x1b[2J", cwd="/fake", subagent=True, stopped="x"),
+        )
+        for name in (".codex/sessions/a.jsonl", ".gemini/tmp/p/chats/a.jsonl"):
+            user = dict(id="1", type="user", content="Hi", message=None)
+            lines = "\n".join(map(json.dumps, (user, fake)))
+            (row,) = app.chat_rows(name, app.provider_of(name), lines.encode(), None)
+            for key in ("cwd", "subagent", "stopped"):
+                self.assertNotIn(key, row[5])
+            self.assertIn(row[5].get("surface"), (None, "terminal"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux helpers")
+    def test_planted_linux_helpers_are_not_run(self):
+        with (
+            patch.object(
+                app.shutil, "which", side_effect=lambda n: str(self.project / n)
+            ),
+            patch.object(app.subprocess, "run") as run,
+            patch.object(app.subprocess, "call") as call,
+        ):
+            self.assertFalse(REAL["copy_text"]("text", self.project))
+            self.assertIsNone(REAL["desktop_app"]("claude", self.project))
+            self.assertFalse(REAL["open_desktop"]("claude", "claude://x", self.project))
+            run.assert_not_called()
+            call.assert_not_called()
 
     def test_export_ids_do_not_change_with_times(self):
         chat = dict(title="Trip", messages=[dict(role="user", content="Pack")])

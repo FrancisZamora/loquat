@@ -1096,8 +1096,10 @@ def parse(name, data, notes, info=None):
     if ext not in (".json", ".jsonl", ".md", ".txt"):
         notes.append(f"Original only: {name}")
         return
+    rewritten = False
     if ext == ".jsonl":
-        data = replay(name, data)
+        original, data = data, replay(name, data)
+        rewritten = data is not original
     raw = data.decode("utf-8-sig")
     if ext in (".txt", ".md") or path.stem.lower() in (
         "memory",
@@ -1113,7 +1115,12 @@ def parse(name, data, notes, info=None):
             for i, line in enumerate(io.StringIO(raw), 1):
                 try:
                     obj = json.loads(line)
-                    if info is not None and isinstance(obj, dict):
+                    if (
+                        info is not None
+                        and isinstance(obj, dict)
+                        # Only replay() may write these, never a log or an import.
+                        and (rewritten or obj.get("type") != "loquat-details")
+                    ):
                         session_details(obj, info)
                     if isinstance(obj, dict) and obj.get("type") == "event_msg":
                         payload = obj.get("payload") or {}
@@ -1857,15 +1864,15 @@ MAC_APPS = {
 }
 
 
-def desktop_app(provider):
+def desktop_app(provider, folder):
     """Find an installed desktop app, as a path on macOS or a link scheme elsewhere."""
     if sys.platform == "darwin":
         return next(
             (
-                str(folder / app)
+                str(place / app)
                 for app in MAC_APPS[provider]
-                for folder in (Path("/Applications"), HOME / "Applications")
-                if (folder / app).is_dir()
+                for place in (Path("/Applications"), HOME / "Applications")
+                if (place / app).is_dir()
             ),
             None,
         )
@@ -1876,8 +1883,8 @@ def desktop_app(provider):
             winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, provider))
             return provider
         return None
-    query = agent_program("xdg-mime", Path.cwd())
-    if query and agent_program("xdg-open", Path.cwd()):
+    query = agent_program("xdg-mime", folder)
+    if query and agent_program("xdg-open", folder):
         found = subprocess.run(
             [query, "query", "default", f"x-scheme-handler/{provider}"],
             capture_output=True,
@@ -1899,7 +1906,7 @@ def desktop_link(provider, prompt, folder):
     return base + "?" + urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
 
 
-def open_desktop(provider, app, link):
+def open_desktop(app, link, folder):
     if sys.platform == "darwin":
         command = ["/usr/bin/open", "-a", app, *([link] if link else [])]
         return subprocess.call(command) == 0
@@ -1908,10 +1915,11 @@ def open_desktop(provider, app, link):
     if sys.platform == "win32":
         os.startfile(link)
         return True
-    return subprocess.call([agent_program("xdg-open", Path.cwd()), link]) == 0
+    opener = agent_program("xdg-open", folder)
+    return bool(opener) and subprocess.call([opener, link]) == 0
 
 
-def copy_text(text):
+def copy_text(text, folder):
     """Put text on the clipboard. Return whether it worked."""
     data = text.encode()
     if sys.platform == "darwin":
@@ -1925,10 +1933,10 @@ def copy_text(text):
         choices = [["xclip", "-selection", "clipboard"], ["xsel", "-ib"]]
         if os.getenv("WAYLAND_DISPLAY"):
             choices.insert(0, ["wl-copy"])
-        command = next((c for c in choices if agent_program(c[0], Path.cwd())), None)
+        command = next((c for c in choices if agent_program(c[0], folder)), None)
         if not command:
             return False
-        command[0] = agent_program(command[0], Path.cwd())
+        command[0] = agent_program(command[0], folder)
     try:
         return (
             subprocess.run(
@@ -1947,7 +1955,7 @@ def copy_text(text):
 
 def find_target(name, folder):
     _, provider, command = TARGETS[name]
-    return agent_program(command, folder) if command else desktop_app(provider)
+    return agent_program(command, folder) if command else desktop_app(provider, folder)
 
 
 def pick_target(row, folder):
@@ -2148,7 +2156,7 @@ def hand_off(root, args):
     print(f"\nPaste this into any agent on this computer:\n\n{prompt}\n")
     if not interactive:
         return
-    if copy_text(prompt):
+    if copy_text(prompt, cwd):
         print("Copied to your clipboard.")
     if args.no_launch:
         return
@@ -2168,7 +2176,7 @@ def hand_off(root, args):
         return
     if not command:
         link = desktop_link(kind, prompt, cwd)
-        if not open_desktop(kind, program, link):
+        if not open_desktop(program, link, cwd):
             print(f"Open {label} yourself and paste the prompt.")
         elif link:
             print(
