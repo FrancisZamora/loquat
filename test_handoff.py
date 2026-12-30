@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -215,7 +216,8 @@ class HandoffTest(unittest.TestCase):
         self.assertIn("Support Windows", self.written())
 
     def test_planted_program_is_not_opened(self):
-        for path in (str(self.project / "claude"), "claude", None):
+        nested = str(self.project / "node_modules/.bin/claude")
+        for path in (str(self.project / "claude"), nested, "claude", None):
             with (
                 patch.object(app.shutil, "which", return_value=path),
                 patch.object(app.subprocess, "call") as call,
@@ -233,6 +235,8 @@ class HandoffTest(unittest.TestCase):
             (1, str(self.project)),
             (None, "\\\\server\\share"),
             (None, "//server/share"),
+            (None, "\\/server/share"),
+            (None, "/\\server/share"),
             (None, "project"),
             (None, ["x"]),
             (None, None),
@@ -256,6 +260,23 @@ class HandoffTest(unittest.TestCase):
         self.assertIn("> Real request", summary)
         self.assertNotIn("Injected", summary)
         self.assertIn("### Inserted automatically", conversation)
+
+    def test_install_below_home_is_allowed_from_home(self):
+        path = str(self.home / ".local/bin/claude")
+        with patch.object(app.shutil, "which", return_value=path):
+            self.assertEqual(app.agent_program("claude", self.home), path)
+
+    def test_inserted_text_is_never_the_last_request(self):
+        for text in ("<hook>Injected</hook>", "\n \u200b<hook>Injected</hook>"):
+            self.log(
+                ".codex/sessions/inserted.jsonl",
+                message("user", text, "2026-04-01T10:00:00Z"),
+            )
+            shutil.rmtree(self.root, ignore_errors=True)
+            self.cli("handoff", "latest", "--no-launch")
+            summary, conversation = self.written().split("## Full conversation")
+            self.assertNotIn("Last request", summary)
+            self.assertIn("### Inserted automatically", conversation)
 
     def test_export_ids_do_not_change_with_times(self):
         chat = dict(title="Trip", messages=[dict(role="user", content="Pack")])

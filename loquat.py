@@ -1154,7 +1154,8 @@ def one_line(text):
 
 def typed(message):
     """Tell a message from text that agents insert under the same role."""
-    return not message["text"].startswith(("<", "Base directory for this skill:"))
+    text = clean_note(message["text"])
+    return not text.startswith(("<", "Base directory for this skill:"))
 
 
 def chat_rows(name, provider, data, sid, query=None, subagents=True):
@@ -1560,9 +1561,12 @@ def agent_program(name, project):
     if not found or not Path(found).is_absolute():
         return None
     # Windows searches the current folder first, where a repository could plant one.
-    parent = Path(found).resolve().parent
-    if parent in (Path.cwd().resolve(), project.resolve()):
-        return None
+    places = (Path(found).parent.resolve(), Path(found).resolve().parent)
+    for base in (Path.cwd().resolve(), project.resolve()):
+        # Normal installs live below home, so only an exact match counts there.
+        broad = HOME.is_relative_to(base)
+        if any(p == base or (not broad and p.is_relative_to(base)) for p in places):
+            return None
     return found
 
 
@@ -1572,7 +1576,7 @@ def project_folder(row):
     if (
         row[4] is None
         and isinstance(folder, str)
-        and not folder.startswith(("\\\\", "//"))
+        and not folder.replace("\\", "/").startswith("//")
         and Path(folder).is_absolute()
         and Path(folder).is_dir()
     ):
@@ -1597,6 +1601,7 @@ def write_handoff(root, row, steps, original):
     talk = [s for s in steps if s[1] != "tool"]
     last = {s[1]: s for s in talk}
     asked = [s for s in talk if s[1] == "user" and typed(dict(text=s[2]))]
+    last.pop("user", None)
     if asked:
         last["user"] = asked[-1]
     facts = [
