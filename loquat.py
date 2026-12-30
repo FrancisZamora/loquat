@@ -962,6 +962,17 @@ def gemini_steps(records):
     yield dict(type="loquat-details", details=details)
 
 
+def grok_request(text):
+    """Return what the person typed, without the context Grok Build puts before it."""
+    text = text.strip()
+    while block := re.match(r"(?s)<(user_info|rules|system[\w-]*)>.*?</\1>\s*", text):
+        text = text[block.end() :]
+    # Context can quote this tag too, so only the last one, at the very end, counts.
+    if text.startswith("<user_query>") and text.endswith("</user_query>"):
+        text = text.removesuffix("</user_query>").rsplit("<user_query>", 1)[1]
+    return text.strip()
+
+
 def grok_steps(records):
     """Read both Grok Build layouts: role and message rows, or typed rows before 2.0."""
     turns = []
@@ -985,10 +996,8 @@ def grok_steps(records):
         if kind == "user":
             if record.get("synthetic_reason") not in (None, "human"):
                 continue
-            asked = re.findall(r"(?s)<user_query>(.*?)</user_query>", text)
-            if asked:
-                text = "\n\n".join(x.strip() for x in asked)
-            elif text.lstrip().startswith(("<user_info>", "<system", "<rules>")):
+            text = grok_request(text)
+            if not text:
                 continue
             turns.append(("user", record, text, []))
         elif kind == "assistant":
