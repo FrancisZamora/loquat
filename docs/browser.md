@@ -20,7 +20,7 @@ Open `chrome://extensions` in your regular browser profile, enable Developer mod
 
 ## Coverage and privacy
 
-Local backup reads default paths under your home directory. Claude Code project JSONL and memory Markdown, Codex sessions and archived sessions, Gemini CLI chats and checkpoints, Pi JSONL, Copilot CLI session events and selected instruction files are included. Custom locations, project-local instructions and remote-only agent state may be missing. The vault stores original bytes even when conversion does not understand a record. Place optional JSON, JSONL, ZIP, text, Markdown, CSV or HTML imports in ~/.loquat/inbox.
+Local backup reads default paths under your home directory. Claude Code project JSONL and memory Markdown, Codex sessions and archived sessions, Gemini CLI chats and checkpoints, Antigravity transcripts, Pi JSONL, Copilot CLI session events and selected instruction files are included. Custom locations, project-local instructions and remote-only agent state may be missing. The vault stores original bytes even when conversion does not understand a record. Place optional JSON, JSONL, ZIP, text, Markdown, CSV or HTML imports in ~/.loquat/inbox.
 
 The browser uses temporary background tabs to visit signed-in history lists and recognized memory settings. It follows same-site chat links, scrolls lists, reads rendered text and stores a version when it changes. It also observes supported conversations you open normally. Opening a page may change read or recent status. Only use this on accounts you own and where you have permission. The extension does not request cookies, send prompts, or call private provider APIs. It does load pages from the three services, which may record these visits.
 

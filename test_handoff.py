@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -37,8 +38,13 @@ class HandoffTest(unittest.TestCase):
         self.root = self.home / "vault"
         self.project = self.home / "project"
         self.project.mkdir()
+        self.copied = []
         for change in (
             patch.object(app, "HOME", self.home),
+            # Never touch the real clipboard or open a real app.
+            patch.object(app, "copy_text", side_effect=self.copy),
+            patch.object(app, "desktop_app", side_effect=lambda provider: None),
+            patch.object(app, "open_desktop", side_effect=AssertionError("opened")),
             patch.dict(os.environ, {"LOQUAT_KEY_DIR": str(self.home / "keys")}),
         ):
             change.start()
@@ -126,6 +132,10 @@ class HandoffTest(unittest.TestCase):
             ),
         )
 
+    def copy(self, text):
+        self.copied.append(text)
+        return True
+
     def log(self, name, *records):
         path = self.home / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -198,14 +208,15 @@ class HandoffTest(unittest.TestCase):
             ) as which,
             patch.object(app.subprocess, "call") as call,
         ):
-            self.cli("handoff", answers=["2", ""])
+            # Chat 2 is from Claude, so the terminal default is Codex.
+            self.cli("handoff", answers=["2", "", ""])
             which.assert_called_with("codex")
             self.assertEqual(call.call_args.kwargs["cwd"], self.project)
             self.assertIn("HANDOFF.md", call.call_args.args[0][1])
             env = call.call_args.kwargs["env"]
             self.assertEqual(env["NoDefaultCurrentDirectoryInExePath"], "1")
             call.reset_mock()
-            self.cli("handoff", "latest", answers=["n"])
+            self.cli("handoff", "latest", "--to", "claude", answers=["n"])
             call.assert_not_called()
             self.assertIn("Cancelled", self.cli("handoff", answers=["9"]))
 
@@ -224,7 +235,7 @@ class HandoffTest(unittest.TestCase):
                 patch.object(app.shutil, "which", return_value=path),
                 patch.object(app.subprocess, "call") as call,
             ):
-                out = self.cli("handoff", "latest")
+                out = self.cli("handoff", "latest", "--to", "claude")
                 self.assertIn("nothing was opened", out)
                 call.assert_not_called()
 
@@ -279,6 +290,256 @@ class HandoffTest(unittest.TestCase):
             summary, conversation = self.written().split("## Full conversation")
             self.assertNotIn("Last request", summary)
             self.assertIn("### Inserted automatically", conversation)
+
+    def add_gemini(self):
+        folder = ".gemini/tmp/project/chats"
+        self.log(
+            f"{folder}/session-1.jsonl",
+            dict(sessionId="s", projectHash="p", kind="main"),
+            dict(
+                id="1", type="user", timestamp="2026-05-01T10:00:00Z", content="Draft"
+            ),
+            dict(
+                id="2", type="gemini", timestamp="2026-05-01T10:01:00Z", content="Old"
+            ),
+            {"$rewindTo": "2"},
+            dict(id="3", type="gemini", timestamp="2026-05-01T10:02:00Z", content=""),
+            # The CLI writes a message again when it changes.
+            dict(
+                id="3",
+                type="gemini",
+                timestamp="2026-05-01T10:02:00Z",
+                content=[dict(text="Gemini reply")],
+                toolCalls=[dict(id="c", name="run_shell", args=dict(command="ls"))],
+            ),
+            {
+                "$patch": dict(
+                    id="3",
+                    toolCalls=[
+                        dict(
+                            id="c",
+                            result=[
+                                dict(
+                                    functionResponse=dict(
+                                        response=dict(output="gemini output")
+                                    )
+                                )
+                            ],
+                        )
+                    ],
+                )
+            },
+        )
+        (self.home / folder).with_name(".project_root").write_text(str(self.project))
+        self.log(
+            f"{folder}/session-2.jsonl",
+            dict(sessionId="t", kind="subagent"),
+            dict(id="1", type="user", timestamp="2026-09-01T10:00:00Z", content="Sub"),
+        )
+
+    def add_antigravity(self, name="antigravity-cli"):
+        base = f".gemini/{name}"
+        logs = f"{base}/brain/talk/.system_generated/logs"
+        ask = dict(
+            step_index=0,
+            type="USER_INPUT",
+            created_at="2026-06-01T10:00:00Z",
+            content="<USER_REQUEST>\nFix login\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x",
+        )
+        call = dict(
+            step_index=1,
+            type="PLANNER_RESPONSE",
+            created_at="2026-06-01T10:01:00Z",
+            thinking="unsaid thought",
+            content="Looking",
+            tool_calls=[dict(name="run_command", args=dict(CommandLine="ls"))],
+        )
+        done = dict(step_index=2, type="RUN_COMMAND", content="full output")
+        reply = dict(
+            step_index=3,
+            type="PLANNER_RESPONSE",
+            created_at="2026-06-01T10:02:00Z",
+            content="Login fixed",
+        )
+        self.log(f"{logs}/transcript_full.jsonl", done, call)
+        self.log(
+            f"{logs}/transcript.jsonl", ask, call, {**done, "content": "cut"}, reply
+        )
+        self.log(
+            f"{base}/history.jsonl",
+            dict(conversationId="talk", workspace=str(self.project)),
+        )
+
+    def test_gemini_edits_and_rewinds_are_applied(self):
+        self.add_gemini()
+        out = self.cli("handoff", "latest", "--no-launch")
+        self.assertIn("gemini terminal", out)
+        self.assertIn("~/project", out)
+        text = self.written()
+        self.assertNotIn("> Old", text)
+        self.assertEqual(text.count("> Gemini reply"), 2)
+        self.assertIn("gemini output", self.written("activity.md"))
+
+    def test_antigravity_transcripts_are_joined(self):
+        self.add_antigravity()
+        out = self.cli("handoff", "--from", "antigravity", tty=False)
+        self.assertEqual(out.count("Login fixed"), 1)
+        self.assertIn("antigravity terminal", out)
+        self.assertIn("~/project", out)
+        self.cli("handoff", "latest", "--no-launch")
+        text = self.written()
+        self.assertIn("> Fix login", text)
+        self.assertNotIn("ADDITIONAL_METADATA", text)
+        self.assertNotIn("unsaid thought", text)
+        activity = self.written("activity.md")
+        self.assertIn("full output", activity)
+        self.assertNotIn("cut", activity)
+
+    def test_antigravity_is_backed_up_apart_from_gemini(self):
+        self.add_gemini()
+        self.add_antigravity("antigravity")
+        self.backup()
+        out = self.cli("chats", "--provider", "antigravity")
+        self.assertIn("1 saved chats", out)
+        self.assertIn("antigravity desktop", out)
+        self.assertIn("1 saved chats", self.cli("chats", "--provider", "gemini"))
+        self.cli("restore", self.home / "out", "--source", "antigravity")
+        self.assertEqual(
+            [p.name for p in (self.home / "out/.gemini").iterdir()], ["antigravity"]
+        )
+
+    def test_every_source_reaches_every_target(self):
+        self.add_gemini()
+        self.add_antigravity()
+        self.add_antigravity("antigravity-ide")
+        words = dict(
+            claude="Renaming",
+            codex="Tests passed",
+            gemini="Gemini reply",
+            antigravity="Login fixed",
+        )
+        programs = dict(claude="claude", codex="codex", gemini="gemini")
+        programs["antigravity"] = "agy"
+        for source, expected in words.items():
+            for target, (_, provider, command) in app.TARGETS.items():
+                with (
+                    self.subTest(source=source, target=target),
+                    patch.object(
+                        app.shutil, "which", side_effect=lambda n: str(self.home / n)
+                    ),
+                    patch.object(app, "desktop_app", return_value="App"),
+                    patch.object(app, "open_desktop", return_value=True) as opened,
+                    patch.object(app.subprocess, "call") as call,
+                ):
+                    shutil.rmtree(self.root, ignore_errors=True)
+                    self.cli(
+                        "handoff",
+                        "latest",
+                        "--from",
+                        source,
+                        "--to",
+                        target,
+                        answers=[""],
+                    )
+                    self.assertIn(f"> {expected}", self.written())
+                    prompt = self.copied[-1]
+                    self.assertIn("HANDOFF.md", prompt)
+                    if command:
+                        opened.assert_not_called()
+                        self.assertEqual(
+                            Path(call.call_args.args[0][0]).name, programs[provider]
+                        )
+                        self.assertIn(prompt, call.call_args.args[0])
+                    else:
+                        call.assert_not_called()
+                        self.assertEqual(opened.call_args.args[:2], (provider, "App"))
+
+    def test_desktop_links_carry_prompt_and_folder(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        prompt = "Read C:\\a & b/50% + c?\nThen é"
+        for provider, start, text, place in (
+            ("claude", "claude://code/new?", "q", "folder"),
+            ("codex", "codex://new?", "prompt", "path"),
+        ):
+            link = app.desktop_link(provider, prompt, Path("/a b/c&d"))
+            self.assertTrue(link.startswith(start))
+            self.assertNotIn("+", link)
+            query = parse_qs(urlsplit(link).query)
+            self.assertEqual(query[text], [prompt])
+            self.assertEqual(query[place], [str(Path("/a b/c&d"))])
+        self.assertIsNone(app.desktop_link("antigravity", prompt, Path("/a")))
+
+    def test_menu_prefers_same_kind_of_app(self):
+        apps = patch.object(app, "desktop_app", return_value="App")
+        with (
+            apps,
+            patch.object(app.shutil, "which", side_effect=lambda n: str(self.home / n)),
+            patch.object(app, "open_desktop", return_value=True) as opened,
+        ):
+            self.log(
+                ".codex/sessions/app.jsonl",
+                dict(
+                    type="session_meta",
+                    payload=dict(
+                        id="a", originator="Codex Desktop", cwd=str(self.project)
+                    ),
+                ),
+                message("user", "From the app", "2026-07-01T10:00:00Z"),
+            )
+            out = self.cli("handoff", "latest", answers=["", ""])
+            self.assertIn("codex desktop", out)
+            self.assertEqual(opened.call_args.args[0], "claude")
+            self.assertIn("q=Continue%20a%20conversation", opened.call_args.args[2])
+
+    def test_chain_keeps_earlier_conversations(self):
+        """Codex terminal to Claude Desktop to Gemini CLI to Codex."""
+        self.cli("handoff", "latest", "--from", "codex", "--no-launch")
+        self.log(
+            ".claude/projects/demo/second.jsonl",
+            dict(
+                type="user",
+                entrypoint="claude-desktop",
+                timestamp="2026-07-01T10:00:00Z",
+                cwd=str(self.project),
+                message=dict(role="user", content=self.copied[-1]),
+            ),
+            dict(
+                type="assistant",
+                timestamp="2026-07-01T10:01:00Z",
+                message=dict(role="assistant", content="Claude recap"),
+            ),
+        )
+        out = self.cli("handoff", "latest", "--from", "claude", "--no-launch")
+        self.assertIn("claude desktop", out)
+        second = Path(re.search(r"all of (.*?HANDOFF\.md)", self.copied[-1])[1])
+        self.assertIn("earlier-1.md", second.read_text(encoding="utf8"))
+        # The pasted prompt is not something the person asked for.
+        self.assertNotIn("Last request", second.read_text(encoding="utf8"))
+        self.assertIn(
+            "Tests passed", (second.parent / "earlier-1.md").read_text(encoding="utf8")
+        )
+        self.log(
+            ".gemini/tmp/project/chats/third.jsonl",
+            dict(
+                id="1",
+                type="user",
+                timestamp="2026-08-01T10:00:00Z",
+                content=[dict(text=self.copied[-1])],
+            ),
+            dict(
+                id="2",
+                type="gemini",
+                timestamp="2026-08-01T10:01:00Z",
+                content="Gemini recap",
+            ),
+        )
+        self.cli("handoff", "latest", "--from", "gemini", "--no-launch")
+        third = Path(re.search(r"all of (.*?HANDOFF\.md)", self.copied[-1])[1]).parent
+        self.assertIn("Gemini recap", (third / "HANDOFF.md").read_text(encoding="utf8"))
+        for number, words in ((1, "Tests passed"), (2, "Claude recap")):
+            earlier = (third / f"earlier-{number}.md").read_text(encoding="utf8")
+            self.assertIn(words, earlier)
 
     def test_export_ids_do_not_change_with_times(self):
         chat = dict(title="Trip", messages=[dict(role="user", content="Pack")])
