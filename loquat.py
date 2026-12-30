@@ -1534,13 +1534,13 @@ def print_card(row, label, captured=None):
         detail("Ended", one_line(info["stopped"]))
 
 
-def live_rows(provider=None, query=None, key=None, limit=10):
+def live_rows(provider=None, query=None, key=None, limit=10, agents=AGENTS):
     """Read recent chats straight from local agent folders, without a backup."""
     files = []
     for name, path in sources(HOME, DEFAULT):
         source = provider_of(name)
         if (
-            source in AGENTS
+            source in agents
             and provider in (None, source)
             and path.suffix in (".json", ".jsonl")
             and "subagents" not in path.parts
@@ -1765,13 +1765,14 @@ def project_folder(row):
     return Path.cwd()
 
 
+# Gemini chats are backed up and readable, but handing them off is not supported.
+HANDOFF_AGENTS = tuple(name for name in AGENTS if name != "gemini")
 # Each target: (label, provider, terminal command or None for a desktop app)
 TARGETS = {
     "claude": ("Claude Code in the terminal", "claude", "claude"),
     "claude-desktop": ("Claude Desktop", "claude", None),
     "codex": ("Codex in the terminal", "codex", "codex"),
     "codex-desktop": ("Codex desktop app", "codex", None),
-    "gemini": ("Gemini CLI", "gemini", "gemini"),
 }
 MAC_APPS = {
     "claude": ("Claude.app",),
@@ -1999,7 +2000,7 @@ def handoff_parser(commands):
     h.add_argument(
         "key", nargs="?", help="Chat ID, or latest. Omit to pick from recent chats"
     )
-    h.add_argument("--source", "--from", choices=AGENTS)
+    h.add_argument("--source", "--from", choices=HANDOFF_AGENTS)
     h.add_argument("--target", "--to", choices=TARGETS)
     h.add_argument("--search", help="Only list chats containing this text")
     h.add_argument(
@@ -2021,10 +2022,15 @@ def hand_off(root, args):
         raise ValueError("Limit must be positive")
     key = None if args.key == "latest" else args.key
     interactive = sys.stdin.isatty()
-    rows = live_rows(args.source, args.search, key, 2 if key else args.limit)
+    limit = 2 if key else args.limit
+    rows = live_rows(args.source, args.search, key, limit, HANDOFF_AGENTS)
     if key and not rows:
         with contextlib.closing(connect(root)) as db:
             rows = list(saved_chats(db, provider=args.source, keys=[key]))
+        if any(row[1] == "gemini" for row in rows):
+            raise ValueError(
+                "Gemini chats cannot be handed off. Read one with loquat chat ID."
+            )
     if key and len(rows) > 1:
         raise ValueError("No unique match. Use the full ID.")
     if not rows:
@@ -2055,9 +2061,7 @@ def hand_off(root, args):
         name = info["file"]
         original = HOME / name
         data = original.read_bytes()
-        if provider_of(name) == "gemini":
-            data = replay(name, data)
-        elif original.suffix != ".jsonl":
+        if original.suffix != ".jsonl":
             data = b""
     folder, talk, tools = write_handoff(root, row, timeline(data, row[3]), original)
     prompt = (
@@ -2103,7 +2107,6 @@ def hand_off(root, args):
     extra = {
         "claude": [prompt, "--add-dir", str(folder)],
         "codex": [prompt],
-        "gemini": ["-i", prompt, "--include-directories", str(folder)],
     }[kind]
     # Windows .cmd launchers would otherwise look for node in the project first.
     env = dict(os.environ, NoDefaultCurrentDirectoryInExePath="1")

@@ -343,22 +343,30 @@ class HandoffTest(unittest.TestCase):
 
     def test_gemini_edits_and_rewinds_are_applied(self):
         self.add_gemini()
-        out = self.cli("handoff", "latest", "--no-launch")
-        self.assertIn("gemini terminal", out)
-        self.assertIn("~/project", out)
-        text = self.written()
-        self.assertNotIn("> Old", text)
-        self.assertEqual(text.count("> Gemini reply"), 2)
-        self.assertIn("gemini output", self.written("activity.md"))
+        self.backup()
+        live = self.cli("chats", "latest", "--provider", "gemini")
+        self.assertIn("gemini terminal", live)
+        self.assertIn("~/project", live)
+        key = re.search(r"^([0-9a-f]{10})", live)[1]
+        for text in (live, self.cli("chat", key)):
+            self.assertIn("Gemini reply", text)
+            self.assertNotIn("Old", text)
+        return key
+
+    def test_gemini_is_kept_out_of_handoffs(self):
+        key = self.test_gemini_edits_and_rewinds_are_applied()
+        self.assertNotIn("Gemini reply", self.cli("handoff", tty=False))
+        self.assertIn("Tests passed", self.cli("handoff", "latest", "--no-launch"))
+        self.assertNotIn("gemini", app.TARGETS)
+        with self.assertRaisesRegex(ValueError, "Gemini chats cannot be handed off"):
+            self.cli("handoff", key, "--no-launch")
 
     def test_every_source_reaches_every_target(self):
-        self.add_gemini()
         words = dict(
             claude="Renaming",
             codex="Tests passed",
-            gemini="Gemini reply",
         )
-        programs = dict(claude="claude", codex="codex", gemini="gemini")
+        programs = dict(claude="claude", codex="codex")
         for source, expected in words.items():
             for target, (_, provider, command) in app.TARGETS.items():
                 with (
@@ -441,7 +449,6 @@ class HandoffTest(unittest.TestCase):
             ("claude", "terminal", {"claude"}),
             ("codex", "desktop", {"codex-desktop"}),
             ("codex", "terminal", {"codex"}),
-            ("gemini", "terminal", {"gemini"}),
             # Offer everything when the log does not say where the chat ran.
             ("claude", None, set()),
         ):
@@ -463,7 +470,7 @@ class HandoffTest(unittest.TestCase):
                 self.assertNotEqual(app.TARGETS[chosen][1], provider)
 
     def test_chain_keeps_earlier_conversations(self):
-        """Codex terminal to Claude Desktop to Gemini CLI to Codex."""
+        """Codex to Claude Desktop, back to Codex, and on again."""
         self.cli("handoff", "latest", "--from", "codex", "--no-launch")
         self.log(
             ".claude/projects/demo/second.jsonl",
@@ -490,23 +497,13 @@ class HandoffTest(unittest.TestCase):
             "Tests passed", (second.parent / "earlier-1.md").read_text(encoding="utf8")
         )
         self.log(
-            ".gemini/tmp/project/chats/third.jsonl",
-            dict(
-                id="1",
-                type="user",
-                timestamp="2026-08-01T10:00:00Z",
-                content=[dict(text=self.copied[-1])],
-            ),
-            dict(
-                id="2",
-                type="gemini",
-                timestamp="2026-08-01T10:01:00Z",
-                content="Gemini recap",
-            ),
+            ".codex/sessions/third.jsonl",
+            message("user", self.copied[-1], "2026-08-01T10:00:00Z"),
+            message("assistant", "Codex recap", "2026-08-01T10:01:00Z"),
         )
-        self.cli("handoff", "latest", "--from", "gemini", "--no-launch")
+        self.cli("handoff", "latest", "--from", "codex", "--no-launch")
         third = Path(re.search(r"all of (.*?HANDOFF\.md)", self.copied[-1])[1]).parent
-        self.assertIn("Gemini recap", (third / "HANDOFF.md").read_text(encoding="utf8"))
+        self.assertIn("Codex recap", (third / "HANDOFF.md").read_text(encoding="utf8"))
         for number, words in ((1, "Tests passed"), (2, "Claude recap")):
             earlier = (third / f"earlier-{number}.md").read_text(encoding="utf8")
             self.assertIn(words, earlier)

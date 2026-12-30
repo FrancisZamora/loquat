@@ -1,6 +1,6 @@
 # Continue a chat in another agent
 
-Use `loquat handoff` when one agent runs out of usage and you want to carry on in another. It reads the live logs of Claude Code, Codex, Gemini CLI, Pi and Copilot CLI, so no backup is needed first.
+Use `loquat handoff` when one agent runs out of usage and you want to carry on in another. It reads the live logs of Claude Code, Codex, Pi and Copilot CLI, so no backup is needed first.
 
 ```sh
 loquat handoff                              # pick from recent chats
@@ -11,7 +11,7 @@ loquat handoff 3f9c2d71ab --to claude       # a specific chat
 
 ## Where you can continue
 
-Desktop apps, Gemini CLI and the clipboard step need Loquat 0.7.0 or later.
+Desktop apps and the clipboard step need Loquat 0.7.0 or later.
 
 | Continue in | `--to` | How it opens |
 | --- | --- | --- |
@@ -19,14 +19,13 @@ Desktop apps, Gemini CLI and the clipboard step need Loquat 0.7.0 or later.
 | Claude Desktop | `claude-desktop` | New Code session with the prompt filled in. Confirm the folder, then send |
 | Codex in the terminal | `codex` | Starts with the prompt |
 | Codex desktop app | `codex-desktop` | New chat with the prompt filled in. Send it |
-| Gemini CLI | `gemini` | Starts with the prompt |
 
 Chats from the terminal and desktop versions of Claude Code and Codex can all be continued in any of these. In Claude Desktop, this means sessions in the Code tab.
 
 ## What it does
 
 1. Lists recent chats, newest first, with the time, folder and last messages. Sub-agent and automatic reviewer logs are left out where the agent marks them.
-2. Asks where to continue. Only agents found on your computer are listed, without the app the chat is already in. A Claude Desktop chat can go to Claude Code in the terminal, either version of Codex, or Gemini CLI.
+2. Asks where to continue. Only agents found on your computer are listed, without the app the chat is already in. A Claude Desktop chat can go to Claude Code in the terminal or either version of Codex.
 3. Writes the chat to a new folder in `~/.loquat/handoffs`.
 4. Prints a prompt for the new agent and copies it to your clipboard. On Linux this needs `wl-copy`, `xclip` or `xsel`.
 5. Shows the program and folder, then offers to open it. Use `--no-launch` to skip this. Chats restored from the vault open in your current folder.
@@ -35,7 +34,7 @@ The prompt asks the new agent to confirm the next step with you before it change
 
 ## Hand off more than once
 
-You can go from Codex to Claude Desktop to Gemini CLI and keep going. Each handoff also copies the earlier conversations in the chain, as `earlier-1.md`, `earlier-2.md` and so on, oldest first. Keep the previous handoff folder until you have made the next one.
+You can go from Codex to Claude Desktop, back to Codex, and keep going. Each handoff also copies the earlier conversations in the chain, as `earlier-1.md`, `earlier-2.md` and so on, oldest first. Keep the previous handoff folder until you have made the next one.
 
 ## What is carried over
 
@@ -45,7 +44,7 @@ You can go from Codex to Claude Desktop to Gemini CLI and keep going. Each hando
 | `earlier-1.md` | The conversation this chat was itself continued from, if any |
 | `activity.md` | Every recorded tool call with its output. Long outputs keep their beginning and end |
 
-The new agent starts a new session. Hidden reasoning, image attachments and the old agent's loaded tools and permissions are not transferred. Tool activity is available for Claude Code, Codex and Gemini CLI. Other agents and older vault copies carry messages only. `HANDOFF.md` links to the original log when it is still on disk.
+The new agent starts a new session. Hidden reasoning, image attachments and the old agent's loaded tools and permissions are not transferred. Tool activity is available for Claude Code and Codex. Other agents and older vault copies carry messages only. `HANDOFF.md` links to the original log when it is still on disk.
 
 ## Privacy
 
