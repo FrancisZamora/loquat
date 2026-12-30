@@ -7,6 +7,8 @@ Run `loquat migrate` or open **Loquat Migration.command**. Pick a source, destin
 ```sh
 loquat migrate --from claude --to chatgpt
 loquat migrate --from codex --to gemini --include chats --chat ID
+loquat migrate --from antigravity --to claude --include chats
+loquat migrate --from chatgpt --to antigravity
 loquat migrate --from chatgpt --to claude --include memories
 loquat migrate --from all --to open-source --output ~/Downloads/loquat.zip
 ```
@@ -40,4 +42,4 @@ Pack collects **unreviewed** candidates and their source paths in an encrypted f
 
 Inputs include saved browser memories, Claude Code and Codex memory directories, imported notes, memory files under inbox/memories, and named memory files such as memories.json and memory.md inside the inbox or ZIPs. Use --instructions to include supported agent guidance files. Loquat does not infer personal facts from chat transcripts. It groups whitespace-normalized duplicates, flags competing labeled values and possible contact details, and excludes some likely secrets and hostile instructions. These are heuristics. Review the output before sharing. Unsupported JSON structures and incomplete provider memory views can miss entries.
 
-Choose chatgpt, claude, gemini, codex, claude-code, gemini-cli, portable or loquat as the target. --limit controls characters per output file (default 3000). Oversized individual notes require editing or a larger limit. Provider limits and memory behavior vary. Check what the receiving service retained after using its import controls.
+Choose chatgpt, claude, gemini, antigravity, codex, claude-code, gemini-cli, portable or loquat as the target. --limit controls characters per output file (default 3000). Oversized individual notes require editing or a larger limit. Provider limits and memory behavior vary. Check what the receiving service retained after using its import controls.

@@ -63,8 +63,6 @@ def sources(home, root, inbox_only=False):
             (f".gemini/{name}/brain", "*/.system_generated/logs/transcript*.jsonl")
             for name in ("antigravity", "antigravity-cli", "antigravity-ide")
         ),
-        (".grok/agent-host/projects", "*/agent-transcripts/**/*.jsonl"),
-        (".grok/sessions", "*/*/chat_history.jsonl"),
         (".pi/agent/sessions", "**/*.jsonl"),
         (".pi/agent", "AGENTS.md"),
         (".copilot/session-state", "**/events.jsonl"),
@@ -872,9 +870,9 @@ def whole_log(name, names, read):
 
 
 def replay(name, data):
-    """Rewrite Gemini, Grok Build and Antigravity logs as messages with tool calls."""
+    """Rewrite Gemini CLI and Antigravity logs as messages with tool calls."""
     source = provider_of(name)
-    if source not in ("grok", "antigravity") and not name.startswith(".gemini/tmp/"):
+    if source != "antigravity" and not name.startswith(".gemini/tmp/"):
         return data
     records = []
     for line in io.StringIO(data.decode("utf-8-sig", "replace")):
@@ -897,7 +895,7 @@ def replay(name, data):
     if source == "antigravity":
         steps = antigravity_steps(name, records)
     else:
-        steps = grok_steps(records) if source == "grok" else gemini_steps(records)
+        steps = gemini_steps(records)
     return "\n".join(json.dumps(step, ensure_ascii=False) for step in steps).encode()
 
 
@@ -987,140 +985,6 @@ def gemini_steps(records):
                 )
             yield from agent_turn("assistant", at, text, calls)
     yield dict(type="loquat-details", details=details)
-
-
-CONTEXT = re.compile(r"<(user_info|rules|system[\w-]*)>")
-GROK_TIME = re.compile(r"<timestamp>([^<]*)</timestamp>\s*")
-
-
-def grok_request(text):
-    """Return what the person typed and when, without the context Grok Build adds."""
-    text = text.strip()
-    context = CONTEXT.match(GROK_TIME.sub("", text, count=1))
-    if context:
-        # Context can quote these tags too, so only the last one, at the end, counts.
-        if not text.endswith("</user_query>") or "<user_query>" not in text:
-            return "", None
-        before, text = text.removesuffix("</user_query>").rsplit("<user_query>", 1)
-        if f"</{context[1]}>" not in before:
-            return "", None
-        times = GROK_TIME.findall(before)
-        return text.strip(), grok_time(times[-1]) if times else None
-    time = GROK_TIME.match(text)
-    if time:
-        text = text[time.end() :]
-    if text.startswith("<user_query>") and text.endswith("</user_query>"):
-        text = text.removeprefix("<user_query>").removesuffix("</user_query>")
-    return text.strip(), grok_time(time[1]) if time else None
-
-
-def grok_time(text):
-    """Read a time such as Tuesday, Dec 29, 2026, 9:50 PM (UTC-5)."""
-    found = re.fullmatch(
-        r"\w+, (\w{3})\w* (\d+), (\d{4}), (\d+):(\d\d) ([AP])M"
-        r" \(UTC(?:([+-])(\d+)(?::(\d\d))?)?\)",
-        text.strip(),
-    )
-    months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
-    if not found or found[1] not in months:
-        return None
-    month, day, year, hour, minute, half, sign, hours, minutes = found.groups()
-    offset = dt.timedelta(hours=int(hours or 0), minutes=int(minutes or 0))
-    try:
-        local = dt.datetime(
-            int(year),
-            months.index(month) + 1,
-            int(day),
-            int(hour) % 12 + (12 if half == "P" else 0),
-            int(minute),
-            tzinfo=dt.timezone(-offset if sign == "-" else offset),
-        )
-    except ValueError:
-        return None
-    return moment(dict(timestamp=local.isoformat()))
-
-
-def grok_steps(records):
-    """Read both Grok Build layouts: role and message rows, or typed rows before 2.0."""
-    turns = []
-    calls = {}
-    for number, record in enumerate(records):
-        message = record.get("message")
-        message = message if isinstance(message, dict) else record
-        kind = record.get("role") or record.get("type")
-        content = message.get("content")
-        parts = (
-            [x for x in content if isinstance(x, dict)]
-            if (isinstance(content, list))
-            else []
-        )
-        for part in parts:
-            if part.get("type") == "tool_result" and part.get("tool_use_id") in calls:
-                calls[part["tool_use_id"]][3] = result_text(part.get("content") or "")
-        if kind == "tool_result" and record.get("tool_call_id") in calls:
-            calls[record["tool_call_id"]][3] = result_text(content or "")
-        text = body(content)
-        if kind == "user":
-            if record.get("synthetic_reason") not in (None, "human"):
-                continue
-            text, at = grok_request(text)
-            if not text:
-                continue
-            turns.append(("user", at or moment(record), text, []))
-        elif kind == "assistant":
-            used = [
-                (part.get("id"), part.get("name"), part.get("input"))
-                for part in parts
-                if part.get("type") == "tool_use"
-            ] + [
-                (call.get("id"), call.get("name"), call.get("arguments"))
-                for call in record.get("tool_calls") or []
-                if isinstance(call, dict)
-            ]
-            made = [
-                [f"{number}/{i}", tool, value, ""]
-                for i, (_, tool, value) in enumerate(used)
-            ]
-            calls.update({key: call for (key, *_), call in zip(used, made) if key})
-            turns.append(("assistant", moment(record), text, made))
-    for turn in turns:
-        yield from agent_turn(*turn)
-    yield dict(type="loquat-details", details=dict(surface="terminal"))
-
-
-def grok_sidecar(path):
-    """Read what Grok Build keeps beside a transcript: title, folder and last use."""
-    details = {}
-    meta = {}
-    old = path.name == "chat_history.jsonl"
-    with contextlib.suppress(OSError, ValueError):
-        file = (
-            path.with_name("summary.json")
-            if old
-            else path.parents[4] / "sessions" / path.stem / "meta.json"
-        )
-        loaded = json.loads(file.read_text(encoding="utf8"))
-        meta = loaded if isinstance(loaded, dict) else {}
-    if old:
-        info = meta.get("info")
-        details["cwd"] = info.get("cwd") if isinstance(info, dict) else None
-        details["title"] = meta.get("generated_title") or meta.get("session_summary")
-        at = moment(dict(timestamp=meta.get("updated_at")))
-        # A sub-agent's session looks like any other, but its parent lists it.
-        details["subagent"] = bool(
-            meta.get("hidden")
-            or next(path.parents[1].glob(f"*/subagents/{path.parent.name}"), None)
-        )
-    else:
-        places = meta.get("workspacePaths")
-        details["cwd"] = places[0] if isinstance(places, list) and places else None
-        details["title"] = meta.get("title")
-        at = moment(dict(timestamp=meta.get("updatedAtMs")))
-    if not at:
-        with contextlib.suppress(OSError):
-            at = moment(dict(timestamp=path.stat().st_mtime))
-    details["at"] = at
-    return details
 
 
 def result_text(value):
@@ -1341,6 +1205,7 @@ GUIDES = {
     "chatgpt": "Attach selected chat files to a new chat as reference. Ask ChatGPT to remember specific reviewed preferences separately.",
     "gemini": "For eligible original chat ZIPs use Gemini Settings > Import. Recover those ZIPs with restore. For other chats attach selected files as context. Paste reviewed notes in the memory import flow.",
     "claude": "Paste reviewed notes into Claude's memory import. Attach selected chat files to a new chat for context.",
+    "antigravity": "Mention selected chat files with @ in a new Antigravity conversation as reference. Review notes before adding them as a rule.",
     "portable": "Read the Markdown files locally or process the JSON Lines file with your own tools.",
 }
 
@@ -1478,7 +1343,7 @@ def schedule(root, action, inbox_only=False):
     print(f"Hourly routine loaded. Check {root}/routine.log and errors.log.")
 
 
-AGENTS = ("claude", "codex", "gemini", "grok", "antigravity", "pi", "copilot")
+AGENTS = ("claude", "codex", "gemini", "antigravity", "pi", "copilot")
 
 
 def request_scan(db, *, daily=False):
@@ -1548,7 +1413,7 @@ FAILURES = {
 
 
 CHAT_SOURCES = ("chatgpt", *AGENTS, "browser", "inbox")
-FOLDERS = (".claude", ".gemini", ".chatgpt", ".codex", ".grok", ".pi", ".copilot")
+FOLDERS = (".claude", ".gemini", ".chatgpt", ".codex", ".pi", ".copilot")
 
 
 def one_line(text):
@@ -1683,6 +1548,13 @@ def saved_chats(db, sid=None, provider=None, query=None, keys=(), subagents=Fals
             query,
             subagents or bool(keys),
         ):
+            if source == "antigravity":
+                # Names and parents are not in the log. Use them while they are here.
+                extra = antigravity_summary(HOME / name)
+                if extra.get("subagent") and not (subagents or keys):
+                    continue
+                if isinstance(extra.get("title"), str) and extra["title"].strip():
+                    row = (*row[:2], one_line(extra["title"]), *row[3:])
             if not keys or row[0].startswith(tuple(keys)):
                 yield row
 
@@ -1779,111 +1651,6 @@ def print_card(row, label, captured=None):
         detail("Ended", one_line(info["stopped"]))
 
 
-def grok_app_data():
-    """Return the folder where the Grok Build desktop app keeps its database."""
-    if sys.platform == "darwin":
-        base = HOME / "Library/Application Support"
-    elif sys.platform == "win32":
-        base = Path(os.environ.get("APPDATA") or HOME / "AppData/Roaming")
-    else:
-        base = HOME / ".config"
-    return base / "Cursor/User/globalStorage/state.vscdb"
-
-
-def grok_app_steps(db, chat, *, tools=True):
-    """Read one desktop chat as (at, kind, text, output) steps, in order."""
-    row = db.execute(
-        "SELECT value FROM cursorDiskKV WHERE key=?", (f"composerData:{chat}",)
-    ).fetchone()
-    data = json.loads(row[0]) if row and row[0] else {}
-    steps = []
-    for header in data.get("fullConversationHeadersOnly") or []:
-        row = db.execute(
-            "SELECT value FROM cursorDiskKV WHERE key=?",
-            (f"bubbleId:{chat}:{header.get('bubbleId')}",),
-        ).fetchone()
-        if not row or not row[0]:
-            continue
-        bubble = json.loads(row[0])
-        at = moment(dict(timestamp=bubble.get("createdAt")))
-        text = bubble.get("text")
-        if isinstance(text, str) and text.strip():
-            role = "user" if bubble.get("type") == 1 else "assistant"
-            steps.append([at, role, text, ""])
-        call = bubble.get("toolFormerData")
-        if tools and isinstance(call, dict) and call.get("name"):
-            given = call.get("rawArgs") or call.get("params") or ""
-            steps.append(
-                [
-                    at,
-                    "tool",
-                    f"{call['name']} {shown(given)}",
-                    shown(call.get("result") or call.get("error") or ""),
-                ]
-            )
-    return steps
-
-
-def grok_app_folder(header):
-    """Find a desktop chat's project folder from its workspace record."""
-    place = header.get("workspaceIdentifier")
-    place = place if isinstance(place, dict) else {}
-    folder = (place.get("uri") or {}).get("fsPath")
-    config = (place.get("configPath") or {}).get("fsPath")
-    if not folder and config:
-        with contextlib.suppress(OSError, ValueError, LookupError, TypeError):
-            folders = json.loads(Path(config).read_text(encoding="utf8"))["folders"]
-            folder = str(Path(config).parent / folders[0]["path"])
-    return folder
-
-
-def grok_app_rows(query=None, key=None, limit=10):
-    """List recent Grok Build desktop chats, which live in one SQLite database."""
-    path = grok_app_data()
-    rows = []
-    if not path.is_file():
-        return rows
-    with contextlib.suppress(sqlite3.Error, ValueError, AttributeError, TypeError):
-        # Read only, so a running app is never disturbed.
-        with contextlib.closing(open_database(path)) as db:
-            for chat, updated, value in db.execute(
-                "SELECT composerId,lastUpdatedAt,value FROM composerHeaders"
-                " WHERE isSubagent=0 AND lastUpdatedAt IS NOT NULL ORDER BY recency DESC"
-            ):
-                if len(rows) >= limit:
-                    break
-                name = f"grok-desktop/{chat}"
-                identity = hashlib.sha256(name.encode()).hexdigest()[:10]
-                if key and not identity.startswith(key):
-                    continue
-                turns = [
-                    dict(role=role, text=text, **({"at": at} if at else {}))
-                    for at, role, text, _ in grok_app_steps(db, chat, tools=False)
-                ]
-                if not turns:
-                    continue
-                header = json.loads(value)
-                title = header.get("name")
-                if not isinstance(title, str) or not title.strip():
-                    title = next((m["text"] for m in turns if m["role"] == "user"), "")
-                title = one_line(title)[:90] or "Untitled"
-                if query and not any(
-                    query.casefold() in text.casefold()
-                    for text in (title, *(m["text"] for m in turns))
-                ):
-                    continue
-                if not said((None, None, None, turns)):
-                    turns[-1]["at"] = moment(dict(timestamp=updated))
-                info = dict(
-                    surface="desktop",
-                    cwd=grok_app_folder(header),
-                    file=name,
-                    grok_app_chat=chat,
-                )
-                rows.append((identity, "grok", title, turns, None, info))
-    return rows
-
-
 def live_rows(provider=None, query=None, key=None, limit=10, agents=AGENTS):
     """Read recent chats straight from local agent folders, without a backup."""
     files = []
@@ -1919,17 +1686,7 @@ def live_rows(provider=None, query=None, key=None, limit=10, agents=AGENTS):
                 query,
                 subagents=False,
             ):
-                if source == "grok":
-                    extra = grok_sidecar(path)
-                    if extra.get("subagent"):
-                        continue
-                    row[5]["cwd"] = extra["cwd"]
-                    # Replies have no times, so date the last one by its session.
-                    if extra["at"] and not row[3][-1].get("at"):
-                        row[3][-1]["at"] = extra["at"]
-                    if isinstance(extra["title"], str) and extra["title"].strip():
-                        row = (*row[:2], one_line(extra["title"]), *row[3:])
-                elif source == "antigravity":
+                if source == "antigravity":
                     extra = antigravity_summary(path)
                     if extra.get("subagent"):
                         continue
@@ -1942,8 +1699,6 @@ def live_rows(provider=None, query=None, key=None, limit=10, agents=AGENTS):
                 if title:
                     row = (*row[:2], one_line(str(title)), *row[3:])
                 rows.append(row)
-    if "grok" in agents and provider in (None, "grok"):
-        rows += grok_app_rows(query, key, limit)
     return sorted(rows, key=said, reverse=True)[:limit]
 
 
@@ -2144,22 +1899,12 @@ TARGETS = {
     "claude-desktop": ("Claude Desktop", "claude", None),
     "codex": ("Codex in the terminal", "codex", "codex"),
     "codex-desktop": ("Codex desktop app", "codex", None),
-    "grok": ("Grok Build in the terminal", "grok", "grok"),
-    "grok-desktop": ("Grok Build desktop app", "grok", None),
     "antigravity": ("Antigravity in the terminal", "antigravity", "agy"),
     "antigravity-desktop": ("Antigravity desktop app", "antigravity", None),
-}
-# The Grok Build app is the renamed Cursor and still uses its link scheme.
-SCHEMES = {
-    "claude": "claude",
-    "codex": "codex",
-    "grok": "cursor",
-    "antigravity": "antigravity",
 }
 MAC_APPS = {
     "claude": ("Claude.app",),
     "codex": ("ChatGPT.app", "Codex.app"),
-    "grok": ("Grok Build.app", "Cursor.app"),
     "antigravity": ("Antigravity.app",),
 }
 
@@ -2200,13 +1945,13 @@ def desktop_app(provider, folder):
         import winreg
 
         with contextlib.suppress(OSError):
-            winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, SCHEMES[provider]))
+            winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, provider))
             return provider
         return None
     query = agent_program("xdg-mime", folder)
     if query and agent_program("xdg-open", folder):
         found = subprocess.run(
-            [query, "query", "default", f"x-scheme-handler/{SCHEMES[provider]}"],
+            [query, "query", "default", f"x-scheme-handler/{provider}"],
             capture_output=True,
             text=True,
         )
@@ -2216,9 +1961,6 @@ def desktop_app(provider, folder):
 
 def desktop_link(provider, prompt, folder):
     """Build the documented link for a new session with the prompt filled in."""
-    if provider == "grok":
-        # Its documented prompt link did not fill in a chat when tried with 3.36.19.
-        return None
     base, text, place = {
         "claude": ("claude://code/new", "q", "folder"),
         "codex": ("codex://new", "prompt", "path"),
@@ -2231,10 +1973,8 @@ def desktop_link(provider, prompt, folder):
 
 def open_desktop(app, link, folder):
     if sys.platform == "darwin":
-        command = ["/usr/bin/open", "-a", app, link or str(folder)]
+        command = ["/usr/bin/open", "-a", app, link]
         return subprocess.call(command) == 0
-    if not link:
-        return False
     if sys.platform == "win32":
         os.startfile(link)
         return True
@@ -2468,24 +2208,18 @@ def hand_off(root, args):
         target = pick_target(row, cwd)
     data = b""
     original = None
-    steps = None
-    if "grok_app_chat" in info:
-        with contextlib.closing(open_database(grok_app_data())) as db:
-            steps = grok_app_steps(db, info["grok_app_chat"])
-    elif row[4] is None:
+    if row[4] is None:
         name = info["file"]
         original = HOME / name
         names = {
             Path(name).with_name(p.name).as_posix() for p in original.parent.iterdir()
         }
         data = whole_log(name, names, lambda n: (HOME / n).read_bytes())
-        if provider_of(name) in ("grok", "antigravity"):
+        if provider_of(name) == "antigravity":
             data = replay(name, data)
         elif original.suffix != ".jsonl":
             data = b""
-    folder, talk, tools = write_handoff(
-        root, row, steps or timeline(data, row[3]), original
-    )
+    folder, talk, tools = write_handoff(root, row, timeline(data, row[3]), original)
     prompt = (
         f"{OPENING}{provider.capitalize()}. "
         f"First read all of {folder / 'HANDOFF.md'} and any earlier files it lists. "
@@ -2523,18 +2257,14 @@ def hand_off(root, args):
             print(f"Open {where} in {label} yourself, then paste the prompt.")
         elif kind == "antigravity":
             print(f"Choose {where} as the project, then send the prompt.")
-        elif link:
+        else:
             print(
                 "Confirm the folder if asked, then send the prompt that is filled in."
             )
-        else:
-            print("Start a new chat there and paste the prompt.")
         return
     extra = {
         "claude": [prompt, "--add-dir", str(folder)],
         "codex": [prompt],
-        # Grok refuses to start with an extra folder that it does not trust yet.
-        "grok": [prompt],
         "antigravity": ["-i", prompt, "--add-dir", str(folder)],
     }[kind]
     # Windows .cmd launchers would otherwise look for node in the project first.
@@ -3391,6 +3121,7 @@ DESTINATIONS = {
     "chatgpt": "In a new ChatGPT conversation, attach a selected transcript or paste the relevant turns. Paste reviewed preferences separately and ask ChatGPT to remember them.",
     "claude": "Start a Claude conversation with a selected transcript as reference. Copy reviewed notes into Claude's memory settings if available.",
     "gemini": "Paste a selected transcript into Gemini as context. Copy reviewed preferences into Gemini's personalization settings if available.",
+    "antigravity": "Open Antigravity in your project and mention a selected transcript with @ as reference. Review preferences before adding them as a rule.",
     "open-source": "Read messages.jsonl one line per conversation. Pass each messages array to your model's chat template. Use reviewed memories as separate context. Check the model's context limit first.",
 }
 

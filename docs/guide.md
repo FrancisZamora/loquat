@@ -18,6 +18,7 @@ Chats are listed newest first. Each entry shows the time of the last message, th
 
 ```sh
 loquat chats --provider codex --search "project"
+loquat chats --provider antigravity
 loquat chat ID | less
 loquat chat ID --versions
 loquat chats ID --id 12
@@ -35,6 +36,7 @@ Full transcripts show recognized user and assistant text in order, including vis
 loquat files
 loquat files .claude
 loquat files .gemini --tree
+loquat files .gemini/antigravity --saved --tree
 loquat files .chatgpt --saved --tree
 loquat files .codex/sessions --id 12 --tree
 ```
