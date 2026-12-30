@@ -18,9 +18,9 @@
 
 **Back up your AI chats to an encrypted vault on your computer, and pick up any of them in another agent.**
 
-- **Out of usage? Keep going.** Move a chat between Codex, Claude, Gemini CLI and Grok Build with its messages and command history.
+- **Out of usage? Keep going.** Move a chat between Codex, Claude and Gemini CLI with its messages and command history.
 - **Find the right chat.** See when each one ended, which folder it was in and the last thing you said.
-- **One vault for everything.** Claude Code, Codex, Gemini CLI, Grok Build, Pi and Copilot CLI, plus Claude, ChatGPT and Gemini in Chrome.
+- **One vault for everything.** Claude Code, Codex, Gemini CLI, Pi and Copilot CLI, plus Claude, ChatGPT and Gemini in Chrome.
 - **Private by default.** AES-256-GCM encryption, no account and no hosted service.
 
 ## Install
@@ -76,11 +76,9 @@ Then choose where to continue. Loquat saves the conversation, copies a prompt to
 | | Continue from | Continue in |
 | --- | --- | --- |
 | Claude Code, Codex | Terminal and desktop | Terminal and desktop |
-| Gemini CLI, Grok Build | Terminal | Terminal |
+| Gemini CLI | Terminal | Terminal |
 
 You can chain handoffs, such as Codex to Claude Desktop to Gemini CLI, and the earlier conversations come along. [How handoff works](docs/handoff.md).
-
-> Grok Build arrives in the release after v0.7.1. To use it now, [run from source](docs/development.md#run-from-source).
 
 ## Everyday commands
 
