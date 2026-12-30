@@ -2544,7 +2544,7 @@ def backup(db, root, local_only=False, daily=False):
     checkpoint(db, root)
 
 
-VERSION = "0.8.2"
+VERSION = "0.8.3"
 # One terminal cell holds two square pixels. Dots leave the terminal background visible.
 PALETTE = {
     "g": "F5A623",
