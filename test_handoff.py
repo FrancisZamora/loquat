@@ -434,6 +434,34 @@ class HandoffTest(unittest.TestCase):
             link = opened.call_args.args[1]
             self.assertTrue(link.startswith("claude://code/new?q=Continue%20a%20conv"))
 
+    def test_menu_leaves_out_the_app_the_chat_is_in(self):
+        everything = set(app.TARGETS)
+        for provider, place, own in (
+            ("claude", "desktop", {"claude-desktop"}),
+            ("claude", "terminal", {"claude"}),
+            ("codex", "desktop", {"codex-desktop"}),
+            ("codex", "terminal", {"codex"}),
+            ("gemini", "terminal", {"gemini"}),
+            # Offer everything when the log does not say where the chat ran.
+            ("claude", None, set()),
+        ):
+            row = (None, provider, None, None, None, dict(surface=place))
+            shown = io.StringIO()
+            with (
+                self.subTest(provider=provider, place=place),
+                patch.object(app, "find_target", return_value="found"),
+                patch("builtins.input", return_value=""),
+                redirect_stdout(shown),
+            ):
+                chosen = app.pick_target(row, self.project)
+                offered = {
+                    name
+                    for name, (label, *_) in app.TARGETS.items()
+                    if f"  {label}\n" in shown.getvalue()
+                }
+                self.assertEqual(offered, everything - own)
+                self.assertNotEqual(app.TARGETS[chosen][1], provider)
+
     def test_chain_keeps_earlier_conversations(self):
         """Codex terminal to Claude Desktop to Gemini CLI to Codex."""
         self.cli("handoff", "latest", "--from", "codex", "--no-launch")

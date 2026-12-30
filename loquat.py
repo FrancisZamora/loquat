@@ -1869,10 +1869,20 @@ def find_target(name, folder):
     return agent_program(command, folder) if command else desktop_app(provider, folder)
 
 
+def came_from(row, name):
+    """Tell whether a target is the app the chat is already in."""
+    _, provider, command = TARGETS[name]
+    where = "terminal" if command else "desktop"
+    return provider == row[1] and row[5].get("surface") == where
+
+
 def pick_target(row, folder):
-    """Ask where to continue, offering only agents installed on this computer."""
-    found = {name: find_target(name, folder) for name in TARGETS}
-    names = [name for name in TARGETS if found[name]]
+    """Ask where to continue, offering installed agents other than the chat's own."""
+    names = [
+        name
+        for name in TARGETS
+        if not came_from(row, name) and find_target(name, folder)
+    ]
     if not names:
         return None
     other = [n for n in names if TARGETS[n][1] != row[1]] or names
@@ -2068,7 +2078,7 @@ def hand_off(root, args):
     if args.no_launch:
         return
     if not target:
-        print("No supported agent was found, so nothing was opened.")
+        print("No other supported agent was found, so nothing was opened.")
         return
     label, kind, command = TARGETS[target]
     program = find_target(target, cwd)

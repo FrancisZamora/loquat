@@ -26,7 +26,7 @@ Chats from the terminal and desktop versions of Claude Code and Codex can all be
 ## What it does
 
 1. Lists recent chats, newest first, with the time, folder and last messages. Sub-agent and automatic reviewer logs are left out where the agent marks them.
-2. Asks where to continue. Only agents found on your computer are listed.
+2. Asks where to continue. Only agents found on your computer are listed, without the app the chat is already in. A Claude Desktop chat can go to Claude Code in the terminal, either version of Codex, or Gemini CLI.
 3. Writes the chat to a new folder in `~/.loquat/handoffs`.
 4. Prints a prompt for the new agent and copies it to your clipboard. On Linux this needs `wl-copy`, `xclip` or `xsel`.
 5. Shows the program and folder, then offers to open it. Use `--no-launch` to skip this. Chats restored from the vault open in your current folder.
