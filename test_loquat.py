@@ -1,4 +1,7 @@
+import contextlib
+import io
 import json
+import shutil
 import tempfile
 import unittest
 import zipfile
@@ -151,6 +154,55 @@ class RelayTest(unittest.TestCase):
             r.schedule(self.home / "my vault", "remove")
             self.assertIn("/Delete", run.call_args.args[0])
 
+    @unittest.skipIf(r.os.name == "nt", "Homebrew only")
+    def test_background_jobs_survive_a_homebrew_upgrade(self):
+        def install(version):
+            keg = self.home / "brew/Cellar/loquat" / version / "libexec"
+            for name in ("loquat.py", "runtime/bin/python", "extension/manifest.json"):
+                (keg / name).parent.mkdir(parents=True, exist_ok=True)
+                (keg / name).write_text(version)
+            link = self.home / "brew/opt/loquat"
+            link.parent.mkdir(exist_ok=True)
+            link.unlink(missing_ok=True)
+            link.symlink_to(keg.parent)
+            return keg
+
+        old = install("1.0")
+        shown = io.StringIO()
+        with (
+            patch.object(r, "HOME", self.home),
+            patch.object(r, "__file__", str(old / "loquat.py")),
+            patch.object(r.sys, "platform", "darwin"),
+            patch.object(r.sys, "executable", str(old / "runtime/bin/python")),
+            patch.object(r.subprocess, "run"),
+            contextlib.redirect_stdout(shown),
+        ):
+            r.browser_install(self.root, "chrome", "install")
+            r.schedule(self.root, "install")
+            install("2.0")
+            shutil.rmtree(old.parent)
+            self.assertEqual(r.broken_links(self.root), [])
+            bridge = (self.root / "browser-host").read_text()
+            plist = next(self.home.rglob("*.plist")).read_text()
+            for text in (bridge, plist):
+                self.assertNotIn("Cellar", text)
+                self.assertIn("brew/opt/loquat/libexec", text)
+            folder = self.root / "extension"
+            self.assertIn(str(folder), shown.getvalue())
+            self.assertEqual((folder / "manifest.json").read_text(), "1.0")
+            new = self.home / "brew/opt/loquat/libexec/loquat.py"
+            with patch.object(r, "__file__", str(new)):
+                r.update_extension(self.root)
+            self.assertEqual((folder / "manifest.json").read_text(), "2.0")
+            self.assertEqual([x.name for x in folder.iterdir()], ["manifest.json"])
+            # Links made by older versions are reported instead of failing silently.
+            for path in (self.root / "browser-host", next(self.home.rglob("*.plist"))):
+                path.write_text(
+                    path.read_text().replace("brew/opt/loquat", "brew/gone")
+                )
+            jobs = [job for job, _ in r.broken_links(self.root)]
+            self.assertEqual(jobs, ["Chrome capture", "The hourly backup"])
+
     @unittest.skipIf(r.os.name == "nt", "launchd only")
     def test_schedule(self):
         with (
@@ -163,4 +215,6 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(config["StartInterval"], 3600)
             self.assertEqual(config["ProgramArguments"][-1], "--inbox-only")
             run.assert_called_once()
+            r.schedule(self.root, "install")
+            self.assertEqual(run.call_args_list[1].args[0][1], "bootout")
             r.schedule(self.root, "remove")

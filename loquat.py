@@ -425,6 +425,46 @@ def windows_browser(root, browser, action):
     )
 
 
+def upgrade_safe(path):
+    """Swap a versioned Homebrew folder for the link that follows upgrades."""
+    path = Path(path)
+    parts = path.parts
+    if "Cellar" in parts and len(parts) > parts.index("Cellar") + 3:
+        i = parts.index("Cellar")
+        link = Path(*parts[:i], "opt", parts[i + 1], *parts[i + 3 :])
+        with contextlib.suppress(OSError):
+            if os.path.samefile(link, path):
+                return link
+    return path
+
+
+def background_command(root, name):
+    """Return the Python and script for a job that must keep working after upgrades."""
+    here = Path(__file__).resolve()
+    script = upgrade_safe(here)
+    if script == here:
+        # A checkout can move, so keep a copy beside the vault.
+        script = root / name
+        script.write_bytes(here.read_bytes())
+    return [str(upgrade_safe(sys.executable)), "-I", str(script)]
+
+
+def update_extension(root):
+    """Keep the extension in a folder that stays put, since Chrome stores its path."""
+    source = Path(__file__).resolve().parent / "extension"
+    target = root / "extension"
+    if source.is_dir() and source != target:
+        target.mkdir(parents=True, exist_ok=True)
+        for file in source.iterdir():
+            copy = target / file.name
+            data = file.read_bytes()
+            if not copy.exists() or copy.read_bytes() != data:
+                part = target / f".{file.name}.part"
+                part.write_bytes(data)
+                part.replace(copy)
+    return target
+
+
 def browser_install(root, browser, action):
     if sys.platform == "win32":
         return windows_browser(root, browser, action)
@@ -451,12 +491,10 @@ def browser_install(root, browser, action):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     bridge = root / "browser-host"
-    script = root / "browser.py"
-    script.write_bytes(Path(__file__).read_bytes())
     bridge.write_text(
         "#!/bin/sh\nexec "
         + shlex.join(
-            [sys.executable, "-I", str(script), "--vault", str(root), "native"]
+            [*background_command(root, "browser.py"), "--vault", str(root), "native"]
         )
         + ' "$@"\n'
     )
@@ -474,8 +512,10 @@ def browser_install(root, browser, action):
         )
     )
     print(
-        f"Registered {path}\nLoad unpacked in chrome://extensions and select {Path(__file__).resolve().parent / 'extension'}"
+        f"Registered {path}\nLoad unpacked in chrome://extensions and select {update_extension(root)}"
     )
+    if sys.platform == "darwin":
+        print("In the file window, press Command-Shift-G to paste that path.")
 
 
 def browser_record(db, item):
@@ -1319,12 +1359,10 @@ def schedule(root, action, inbox_only=False):
         print("Launch agent definition removed. Vault retained.")
         return
     path.parent.mkdir(exist_ok=True, parents=True)
-    script = root / "routine.py"
     config = {
         "Label": AGENT,
         "ProgramArguments": [
-            sys.executable,
-            str(script),
+            *background_command(root, "routine.py"),
             "--vault",
             str(root),
             "scheduled",
@@ -1336,9 +1374,15 @@ def schedule(root, action, inbox_only=False):
     }
     if inbox_only:
         config["ProgramArguments"].append("--inbox-only")
-    with path.open("xb") as f:
+    if path.exists():
+        # Replace an earlier job, so upgrades do not need a separate removal.
+        subprocess.run(
+            ["launchctl", "bootout", domain + "/" + AGENT],
+            check=False,
+            stderr=subprocess.DEVNULL,
+        )
+    with path.open("wb") as f:
         plistlib.dump(config, f)
-    script.write_bytes(Path(__file__).read_bytes())
     subprocess.run(["launchctl", "bootstrap", domain, str(path)], check=True)
     print(f"Hourly routine loaded. Check {root}/routine.log and errors.log.")
 
@@ -2405,6 +2449,24 @@ def browse_files(args, files=None):
         )
 
 
+def broken_links(root):
+    """List background jobs whose program an upgrade or move has removed."""
+    broken = []
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        command = shlex.split((root / "browser-host").read_text().splitlines()[1])
+        if sys.platform != "win32" and not all(
+            Path(part).exists() for part in (command[1], command[3])
+        ):
+            broken.append(("Chrome capture", "loquat browser install"))
+    with contextlib.suppress(OSError, ValueError, LookupError):
+        path = HOME / "Library/LaunchAgents" / (AGENT + ".plist")
+        command = plistlib.loads(path.read_bytes())["ProgramArguments"]
+        script = next(part for part in command if part.endswith(".py"))
+        if not Path(command[0]).exists() or not Path(script).exists():
+            broken.append(("The hourly backup", "loquat schedule install"))
+    return broken
+
+
 def overview(db, root, *, compact=False, live=False):
     prefix = "" if live else gold("loquat") + "   /   "
     print(f"{prefix}{root}   /   AES-256-GCM")
@@ -2464,6 +2526,8 @@ def overview(db, root, *, compact=False, live=False):
                     print(f"    {total} · {FAILURES.get(reason, 'unknown error')}")
     if not (root / "browser-host").exists():
         print("\nBrowser setup needed. Run loquat browser install.")
+    for job, repair in broken_links(root):
+        print(f"\n{job} stopped working after an upgrade. Run {repair} to fix it.")
 
 
 def backup(db, root, local_only=False, daily=False):
@@ -2480,7 +2544,7 @@ def backup(db, root, local_only=False, daily=False):
     checkpoint(db, root)
 
 
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 # One terminal cell holds two square pixels. Dots leave the terminal background visible.
 PALETTE = {
     "g": "F5A623",
@@ -3520,6 +3584,9 @@ def main():
             else:
                 browser_install(root, args.browser, args.action)
         elif args.command == "native":
+            with contextlib.suppress(OSError):
+                # After an upgrade, Chrome loads the new files when it next starts.
+                update_extension(root)
             native(db, args.origin)
         elif args.command == "scheduled" and not args.inbox_only:
             backup(db, root, daily=True)
