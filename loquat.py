@@ -28,6 +28,7 @@ import struct
 import subprocess
 import sys
 import urllib.parse
+import urllib.request
 import zipfile
 import zlib
 
@@ -58,6 +59,10 @@ def sources(home, root, inbox_only=False):
         (".gemini/tmp", "**/chats/*.jsonl"),
         (".gemini/tmp", "**/checkpoints/*.json"),
         (".gemini", "history/**/*.jsonl"),
+        *(
+            (f".gemini/{name}/brain", "*/.system_generated/logs/transcript*.jsonl")
+            for name in ("antigravity", "antigravity-cli", "antigravity-ide")
+        ),
         (".grok/agent-host/projects", "*/agent-transcripts/**/*.jsonl"),
         (".grok/sessions", "*/*/chat_history.jsonl"),
         (".pi/agent/sessions", "**/*.jsonl"),
@@ -842,15 +847,34 @@ def messages(items):
 
 
 def provider_of(name):
-    """Name the provider of a vault path."""
+    """Name the provider of a vault path. Antigravity keeps its files in .gemini."""
     parts = Path(name).parts
+    if parts[0] == ".gemini" and len(parts) > 1 and parts[1].startswith("antigravity"):
+        return "antigravity"
     return parts[1] if parts[0] == "browser" else parts[0].lstrip(".")
 
 
+def clipped_copy(name):
+    """Return the fuller transcript that Antigravity keeps beside a clipped one."""
+    if provider_of(name) == "antigravity" and name.endswith("/transcript.jsonl"):
+        return name.removesuffix(".jsonl") + "_full.jsonl"
+    return None
+
+
+def whole_log(name, names, read):
+    """Read a log. Either Antigravity transcript can lack steps, so join both."""
+    data = read(name)
+    if provider_of(name) == "antigravity" and name.endswith("/transcript_full.jsonl"):
+        short = name.removesuffix("_full.jsonl") + ".jsonl"
+        if short in names:
+            data += b"\n" + read(short)
+    return data
+
+
 def replay(name, data):
-    """Rewrite Gemini CLI and Grok Build logs as plain messages with tool calls."""
-    grok = name.startswith(".grok/")
-    if not grok and not name.startswith(".gemini/tmp/"):
+    """Rewrite Gemini, Grok Build and Antigravity logs as messages with tool calls."""
+    source = provider_of(name)
+    if source not in ("grok", "antigravity") and not name.startswith(".gemini/tmp/"):
         return data
     records = []
     for line in io.StringIO(data.decode("utf-8-sig", "replace")):
@@ -870,7 +894,10 @@ def replay(name, data):
         if not isinstance(whole, dict):
             return b""
         records = [{**whole, "messages": None}, {"$set": whole}]
-    steps = grok_steps(records) if grok else gemini_steps(records)
+    if source == "antigravity":
+        steps = antigravity_steps(name, records)
+    else:
+        steps = grok_steps(records) if source == "grok" else gemini_steps(records)
     return "\n".join(json.dumps(step, ensure_ascii=False) for step in steps).encode()
 
 
@@ -1106,6 +1133,83 @@ def result_text(value):
     if isinstance(value, dict) and isinstance(value.get("text"), str):
         value = value["text"]
     return shown(value)
+
+
+def antigravity_steps(name, records):
+    """Order Antigravity steps and join each tool result to the call before it."""
+    steps = {}
+    for number, record in enumerate(records):
+        # The fuller transcript comes first, so its copy of a step wins.
+        steps.setdefault(record.get("step_index", f"line {number}"), record)
+    if all(isinstance(key, int) for key in steps):
+        steps = dict(sorted(steps.items()))
+    terminal = Path(name).parts[1] == "antigravity-cli"
+    details = {"surface": "terminal" if terminal else "desktop"}
+    turns = []
+    waiting = []
+    for key, record in steps.items():
+        kind = record.get("type")
+        at = record.get("created_at")
+        text = record.get("content")
+        text = text if isinstance(text, str) else ""
+        if kind in ("CHECKPOINT", "CONVERSATION_HISTORY", "SYSTEM_MESSAGE"):
+            continue
+        details.pop("stopped", None)
+        if kind == "USER_INPUT":
+            request = re.search(r"(?s)<USER_REQUEST>(.*?)</USER_REQUEST>", text)
+            text = (request[1] if request else text).strip()
+            # Plan mode puts its command before a handoff prompt.
+            text = text.removeprefix("/plan ") if f"/plan {OPENING}" in text else text
+            turns.append(("user", at, text, []))
+            waiting = []
+        elif kind == "PLANNER_RESPONSE":
+            calls = [
+                [f"{key}/{i}", call.get("name"), call.get("args"), ""]
+                for i, call in enumerate(record.get("tool_calls") or [])
+                if isinstance(call, dict)
+            ]
+            turns.append(("assistant", at, text, calls))
+            waiting = list(calls)
+        elif kind == "ERROR_MESSAGE":
+            details["stopped"] = text or shown(record.get("error") or "")
+        else:
+            output = "\n".join(filter(None, (text, shown(record.get("error") or ""))))
+            if output and waiting:
+                waiting.pop(0)[3] = output
+            elif output:
+                turns.append(("assistant", at, "", [[f"{key}", kind, "", output]]))
+    for turn in turns:
+        yield from agent_turn(*turn)
+    yield dict(type="loquat-details", details=details)
+
+
+def open_database(path):
+    """Open another app's SQLite file without writing to it, open or closed."""
+    # A closed app leaves no log beside the file, and SQLite would try to make one.
+    mode = "mode=ro" if Path(f"{path}-wal").exists() else "immutable=1"
+    return sqlite3.connect(f"{path.as_uri()}?{mode}", uri=True, timeout=2)
+
+
+def antigravity_summary(path):
+    """Read a chat's title, folder and parent from Antigravity's summaries."""
+    details = {}
+    with contextlib.suppress(sqlite3.Error, OSError, ValueError, TypeError):
+        base = path.parents[4]
+        with contextlib.closing(
+            open_database(base / "conversation_summaries.db")
+        ) as db:
+            row = db.execute(
+                "SELECT title,workspace_uris,parent_conversation_id"
+                " FROM conversation_summaries WHERE conversation_id=?",
+                (path.parents[2].name,),
+            ).fetchone()
+        if row:
+            details = dict(title=row[0], subagent=bool(row[2]))
+            places = json.loads(row[1]) if row[1] else []
+            if places and str(places[0]).startswith("file:///"):
+                address = urllib.parse.urlsplit(places[0]).path
+                details["cwd"] = urllib.request.url2pathname(address)
+    return details
 
 
 def recorded_folder(path):
@@ -1374,7 +1478,7 @@ def schedule(root, action, inbox_only=False):
     print(f"Hourly routine loaded. Check {root}/routine.log and errors.log.")
 
 
-AGENTS = ("claude", "codex", "gemini", "grok", "pi", "copilot")
+AGENTS = ("claude", "codex", "gemini", "grok", "antigravity", "pi", "copilot")
 
 
 def request_scan(db, *, daily=False):
@@ -1549,6 +1653,10 @@ def saved_chats(db, sid=None, provider=None, query=None, keys=(), subagents=Fals
         path = Path(name)
         top = path.parts[0].lstrip(".")
         source = provider_of(name)
+        if clipped_copy(name) in files:
+            continue
+        if source == "antigravity":
+            top = source
         if source not in CHAT_SOURCES or (provider and provider not in (source, top)):
             continue
         if (
@@ -1570,7 +1678,7 @@ def saved_chats(db, sid=None, provider=None, query=None, keys=(), subagents=Fals
         for row in chat_rows(
             name,
             source,
-            b"".join(chunks(db, blocks)),
+            whole_log(name, files, lambda n: b"".join(chunks(db, files[n]))),
             sid,
             query,
             subagents or bool(keys),
@@ -1737,9 +1845,7 @@ def grok_app_rows(query=None, key=None, limit=10):
         return rows
     with contextlib.suppress(sqlite3.Error, ValueError, AttributeError, TypeError):
         # Read only, so a running app is never disturbed.
-        with contextlib.closing(
-            sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
-        ) as db:
+        with contextlib.closing(open_database(path)) as db:
             for chat, updated, value in db.execute(
                 "SELECT composerId,lastUpdatedAt,value FROM composerHeaders"
                 " WHERE isSubagent=0 AND lastUpdatedAt IS NOT NULL ORDER BY recency DESC"
@@ -1781,10 +1887,12 @@ def grok_app_rows(query=None, key=None, limit=10):
 def live_rows(provider=None, query=None, key=None, limit=10, agents=AGENTS):
     """Read recent chats straight from local agent folders, without a backup."""
     files = []
-    for name, path in sources(HOME, DEFAULT):
+    found = dict(sources(HOME, DEFAULT))
+    for name, path in found.items():
         source = provider_of(name)
         if (
             source in agents
+            and clipped_copy(name) not in found
             and provider in (None, source)
             and path.suffix in (".json", ".jsonl")
             and "subagents" not in path.parts
@@ -1806,7 +1914,7 @@ def live_rows(provider=None, query=None, key=None, limit=10, agents=AGENTS):
             for row in chat_rows(
                 name,
                 source,
-                path.read_bytes(),
+                whole_log(name, found, lambda n: found[n].read_bytes()),
                 None,
                 query,
                 subagents=False,
@@ -1820,6 +1928,13 @@ def live_rows(provider=None, query=None, key=None, limit=10, agents=AGENTS):
                     if extra["at"] and not row[3][-1].get("at"):
                         row[3][-1]["at"] = extra["at"]
                     if isinstance(extra["title"], str) and extra["title"].strip():
+                        row = (*row[:2], one_line(extra["title"]), *row[3:])
+                elif source == "antigravity":
+                    extra = antigravity_summary(path)
+                    if extra.get("subagent"):
+                        continue
+                    row[5]["cwd"] = extra.get("cwd")
+                    if isinstance(extra.get("title"), str) and extra["title"].strip():
                         row = (*row[:2], one_line(extra["title"]), *row[3:])
                 elif not row[5].get("cwd"):
                     row[5]["cwd"] = recorded_folder(path)
@@ -2031,13 +2146,21 @@ TARGETS = {
     "codex-desktop": ("Codex desktop app", "codex", None),
     "grok": ("Grok Build in the terminal", "grok", "grok"),
     "grok-desktop": ("Grok Build desktop app", "grok", None),
+    "antigravity": ("Antigravity in the terminal", "antigravity", "agy"),
+    "antigravity-desktop": ("Antigravity desktop app", "antigravity", None),
 }
 # The Grok Build app is the renamed Cursor and still uses its link scheme.
-SCHEMES = {"claude": "claude", "codex": "codex", "grok": "cursor"}
+SCHEMES = {
+    "claude": "claude",
+    "codex": "codex",
+    "grok": "cursor",
+    "antigravity": "antigravity",
+}
 MAC_APPS = {
     "claude": ("Claude.app",),
     "codex": ("ChatGPT.app", "Codex.app"),
     "grok": ("Grok Build.app", "Cursor.app"),
+    "antigravity": ("Antigravity.app",),
 }
 
 
@@ -2099,8 +2222,10 @@ def desktop_link(provider, prompt, folder):
     base, text, place = {
         "claude": ("claude://code/new", "q", "folder"),
         "codex": ("codex://new", "prompt", "path"),
+        # This link has no way to name a folder.
+        "antigravity": ("antigravity://open", "prompt", None),
     }[provider]
-    query = {text: prompt, place: str(folder)}
+    query = {text: prompt, **({place: str(folder)} if place else {})}
     return base + "?" + urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
 
 
@@ -2345,14 +2470,16 @@ def hand_off(root, args):
     original = None
     steps = None
     if "grok_app_chat" in info:
-        uri = grok_app_data().as_uri() + "?mode=ro"
-        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+        with contextlib.closing(open_database(grok_app_data())) as db:
             steps = grok_app_steps(db, info["grok_app_chat"])
     elif row[4] is None:
         name = info["file"]
         original = HOME / name
-        data = original.read_bytes()
-        if provider_of(name) == "grok":
+        names = {
+            Path(name).with_name(p.name).as_posix() for p in original.parent.iterdir()
+        }
+        data = whole_log(name, names, lambda n: (HOME / n).read_bytes())
+        if provider_of(name) in ("grok", "antigravity"):
             data = replay(name, data)
         elif original.suffix != ".jsonl":
             data = b""
@@ -2394,6 +2521,8 @@ def hand_off(root, args):
         link = desktop_link(kind, prompt, cwd)
         if not open_desktop(program, link, cwd):
             print(f"Open {where} in {label} yourself, then paste the prompt.")
+        elif kind == "antigravity":
+            print(f"Choose {where} as the project, then send the prompt.")
         elif link:
             print(
                 "Confirm the folder if asked, then send the prompt that is filled in."
@@ -2406,6 +2535,7 @@ def hand_off(root, args):
         "codex": [prompt],
         # Grok refuses to start with an extra folder that it does not trust yet.
         "grok": [prompt],
+        "antigravity": ["-i", prompt, "--add-dir", str(folder)],
     }[kind]
     # Windows .cmd launchers would otherwise look for node in the project first.
     env = dict(os.environ, NoDefaultCurrentDirectoryInExePath="1")

@@ -544,6 +544,102 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(len(self.copied), 1)
         self.assertIn("paste the prompt", out)
 
+    def add_antigravity(self, name="antigravity-cli"):
+        base = f".gemini/{name}"
+        logs = f"{base}/brain/talk/.system_generated/logs"
+        ask = dict(
+            step_index=0,
+            type="USER_INPUT",
+            created_at="2026-06-01T10:00:00Z",
+            content="<USER_REQUEST>\nFix login\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x",
+        )
+        call = dict(
+            step_index=1,
+            type="PLANNER_RESPONSE",
+            created_at="2026-06-01T10:01:00Z",
+            thinking="unsaid thought",
+            content="Looking",
+            tool_calls=[dict(name="run_command", args=dict(CommandLine="ls"))],
+        )
+        done = dict(step_index=2, type="RUN_COMMAND", content="full output")
+        reply = dict(
+            step_index=3,
+            type="PLANNER_RESPONSE",
+            created_at="2026-06-01T10:02:00Z",
+            content="Login fixed",
+        )
+        self.log(f"{logs}/transcript_full.jsonl", done, call)
+        self.log(
+            f"{logs}/transcript.jsonl", ask, call, {**done, "content": "cut"}, reply
+        )
+        db = sqlite3.connect(self.home / base / "conversation_summaries.db")
+        db.execute(
+            "CREATE TABLE conversation_summaries(conversation_id TEXT,title TEXT,"
+            "workspace_uris TEXT,parent_conversation_id TEXT)"
+        )
+        rows = [
+            ("talk", "", json.dumps([self.project.as_uri()]), ""),
+            ("child", "Helper", "", "talk"),
+        ]
+        db.executemany("INSERT INTO conversation_summaries VALUES(?,?,?,?)", rows)
+        # Real apps keep this mode on, which matters once they are closed.
+        db.commit()
+        db.execute("PRAGMA journal_mode=WAL")
+        db.close()
+        self.log(
+            f"{base}/brain/child/.system_generated/logs/transcript.jsonl",
+            {**ask, "content": "Sub task", "created_at": "2026-09-01T10:00:00Z"},
+        )
+
+    def test_antigravity_transcripts_are_joined(self):
+        self.add_antigravity()
+        out = self.cli("handoff", "--from", "antigravity", tty=False)
+        self.assertEqual(out.count("Login fixed"), 1)
+        self.assertNotIn("Sub task", out)
+        self.assertIn("antigravity terminal", out)
+        self.assertIn("~/project", out)
+        self.cli("handoff", "latest", "--no-launch")
+        text = self.written()
+        self.assertIn("> Fix login", text)
+        self.assertNotIn("ADDITIONAL_METADATA", text)
+        self.assertNotIn("unsaid thought", text)
+        activity = self.written("activity.md")
+        self.assertIn("full output", activity)
+        self.assertNotIn("cut", activity)
+
+    def test_antigravity_is_backed_up_apart_from_gemini(self):
+        self.add_gemini()
+        self.add_antigravity("antigravity")
+        self.backup()
+        out = self.cli("chats", "--provider", "antigravity")
+        self.assertIn("2 saved chats", out)
+        self.assertIn("antigravity desktop", out)
+        self.assertIn("1 saved chats", self.cli("chats", "--provider", "gemini"))
+        self.cli("restore", self.home / "out", "--source", "antigravity")
+        self.assertEqual(
+            [p.name for p in (self.home / "out/.gemini").iterdir()], ["antigravity"]
+        )
+
+    def test_antigravity_plan_mode_keeps_the_chain(self):
+        self.cli("handoff", "latest", "--from", "codex", "--no-launch")
+        self.log(
+            ".gemini/antigravity-cli/brain/plan/.system_generated/logs/transcript.jsonl",
+            dict(
+                step_index=0,
+                type="USER_INPUT",
+                created_at="2026-08-01T10:00:00Z",
+                content=f"<USER_REQUEST>\n/plan {self.copied[-1]}\n</USER_REQUEST>",
+            ),
+        )
+        self.cli("handoff", "latest", "--from", "antigravity", "--no-launch")
+        self.assertIn(
+            "earlier-1.md",
+            self.copied[-1]
+            + "".join(
+                path.name for path in (self.root / "handoffs").glob("*/earlier-1.md")
+            ),
+        )
+
     def test_unreadable_grok_database_does_not_hide_other_chats(self):
         path = app.grok_app_data()
         path.parent.mkdir(parents=True)
@@ -603,12 +699,14 @@ class HandoffTest(unittest.TestCase):
 
     def test_every_source_reaches_every_target(self):
         self.add_grok()
+        self.add_antigravity()
         words = dict(
             claude="Renaming",
             codex="Tests passed",
             grok="Build is green",
+            antigravity="Login fixed",
         )
-        programs = dict(claude="claude", codex="codex", grok="grok")
+        programs = dict(claude="claude", codex="codex", grok="grok", antigravity="agy")
         for source, expected in words.items():
             for target, (_, provider, command) in app.TARGETS.items():
                 with (
@@ -644,7 +742,9 @@ class HandoffTest(unittest.TestCase):
                         self.assertEqual(opened.call_args.args[0], "App")
                         link = opened.call_args.args[1]
                         scheme = link and link.split(":")[0]
-                        expected_scheme = dict(claude="claude", codex="codex")
+                        expected_scheme = dict(
+                            claude="claude", codex="codex", antigravity="antigravity"
+                        )
                         self.assertEqual(scheme, expected_scheme.get(provider))
 
     def test_desktop_links_carry_prompt_and_folder(self):
@@ -694,6 +794,8 @@ class HandoffTest(unittest.TestCase):
             ("codex", "terminal", {"codex"}),
             ("grok", "terminal", {"grok"}),
             ("grok", "desktop", {"grok-desktop"}),
+            ("antigravity", "terminal", {"antigravity"}),
+            ("antigravity", "desktop", {"antigravity-desktop"}),
             # Offer everything when the log does not say where the chat ran.
             ("claude", None, set()),
         ):
