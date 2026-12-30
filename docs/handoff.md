@@ -11,7 +11,7 @@ loquat handoff 3f9c2d71ab --to claude       # a specific chat
 
 ## Where you can continue
 
-> Desktop apps, Gemini CLI and the clipboard step are new since v0.6.0. Until the next release, [run from source](development.md#run-from-source) to use them.
+Desktop apps, Gemini CLI and the clipboard step need Loquat 0.7.0 or later.
 
 | Continue in | `--to` | How it opens |
 | --- | --- | --- |

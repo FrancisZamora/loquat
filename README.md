@@ -13,7 +13,7 @@
     █████████████                    ██
     █████████████
      ▀█████████▀     Your AI history, yours to keep.
-       ▀▀███▀▀       v0.6.0
+       ▀▀███▀▀       v0.7.0
 ```
 
 **Back up your AI chats to an encrypted vault on your computer, and pick up any of them in another agent.**
@@ -79,8 +79,6 @@ Then choose where to continue. Loquat saves the conversation, copies a prompt to
 | Gemini CLI | Terminal | Terminal |
 
 You can chain handoffs, such as Codex to Claude Desktop to Gemini CLI, and the earlier conversations come along. [How handoff works](docs/handoff.md).
-
-> Handing off to desktop apps and Gemini CLI arrives in the release after v0.6.0. To use them now, [run from source](docs/development.md#run-from-source).
 
 ## Everyday commands
 
