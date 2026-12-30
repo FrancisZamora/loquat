@@ -41,12 +41,69 @@ Download [loquat-windows-x64.zip](https://github.com/FrancisZamora/loquat/releas
 ## Quick start
 
 ```sh
-loquat backup --local-only   # save your coding agent sessions
+loquat backup --local-only   # save your coding agent chats
 loquat chats                 # browse them, newest first
 loquat handoff               # continue one in another agent
 ```
 
-To include Claude and ChatGPT on the web, [set up the Chrome extension](docs/browser.md).
+## Back up your chats and memories
+
+### 1. Set up the Chrome extension
+
+Claude and ChatGPT on the web are saved through Chrome. Skip this step if you only use coding agents.
+
+1. Connect Loquat to Chrome.
+
+   ```sh
+   loquat browser install
+   ```
+
+2. Open `chrome://extensions` and turn on **Developer mode**.
+3. Click **Load unpacked** and choose the folder that the command printed. On a Mac, press Command-Shift-G to paste the path.
+4. Sign in to Claude and ChatGPT in the same Chrome profile, then refresh any tabs that were already open.
+
+The extension only runs on supported AI sites, and its popup can pause each one. [What it reads and what it can miss](docs/browser.md#coverage-and-privacy).
+
+### 2. Run a backup
+
+```sh
+loquat backup                # coding agents, plus a scan of your web chats and memories
+loquat backup --local-only   # coding agents only
+loquat status                # follow the web scan
+```
+
+Keep Chrome open during a web scan. Loquat opens and closes background tabs while it reads your history. To back up every hour on macOS or Windows, run `loquat schedule install`.
+
+### 3. Check the backup
+
+```sh
+loquat verify                # confirm every saved file can be read back
+loquat list                  # see each backup and when it was made
+```
+
+Then compare the chat counts in `loquat status` with your accounts.
+
+### 4. Look through your history
+
+```sh
+loquat chats                             # every saved chat, newest first
+loquat chats --search "database design"  # search titles and messages
+loquat chat ID                           # read one chat
+loquat chat ID --versions                # find earlier copies of it
+```
+
+### 5. Look through your memories
+
+`loquat backup` also saves the memories it finds in Claude, ChatGPT and your coding agents.
+
+```sh
+loquat memories                       # short previews, with where each came from
+loquat memories ID                    # read one in full
+loquat memories --provider claude     # only one app
+loquat memories --search "writing"    # search the text
+```
+
+If `loquat status` says memory was not saved, run `loquat backup` again with Chrome open. To move memories to another AI, see [migration](docs/migration.md).
 
 ## Switch agents mid-task
 
@@ -85,13 +142,9 @@ You can chain handoffs, such as Codex to Claude Desktop and back to Codex, and t
 | Command | What it does |
 | --- | --- |
 | `loquat run` | Open the live dashboard and keep backing up |
-| `loquat chats --search "database design"` | Search titles and messages |
-| `loquat chat ID` | Read a transcript |
 | `loquat handoff` | Pick a recent chat and continue it in another agent |
 | `loquat handoff latest --to claude` | Continue your newest chat in Claude Code |
-| `loquat memories` | Browse saved memories |
 | `loquat migrate` | Package chats and memories as a ZIP |
-| `loquat schedule install` | Back up every hour on macOS or Windows |
 | `loquat recovery save FILE` | Save a recovery key |
 
 Run `loquat --help` for the rest.
