@@ -5,7 +5,7 @@ export LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 LC_CTYPE=en_US.UTF-8
 cd "$(dirname "$0")"
 base="$HOME/.local/share/loquat"
 tap="$base/homebrew-local"
-version=0.7.0
+version=0.7.1
 mkdir -p "$tap/Formula"
 archive="$base/loquat-$version.tar.gz"
 python="$(brew --prefix)/opt/python@3.13/bin/python3.13"
