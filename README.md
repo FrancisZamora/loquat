@@ -13,7 +13,7 @@
     █████████████                    ██
     █████████████
      ▀█████████▀     Your AI history, yours to keep.
-       ▀▀███▀▀       v0.8.0
+       ▀▀███▀▀       v0.8.1
 ```
 
 **Back up your AI chats to an encrypted vault on your computer, and pick up any of them in another agent.**
