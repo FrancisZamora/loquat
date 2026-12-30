@@ -14,7 +14,9 @@ loquat handoff 3f9c2d71ab --to claude       # a specific chat
 1. Lists recent chats, newest first, with the time, folder and last messages. Sub-agent and automatic reviewer logs are left out.
 2. Writes the chat to a new folder in `~/.loquat/handoffs`.
 3. Prints a prompt you can paste into any agent on the same computer, including the desktop apps.
-4. Offers to open Claude Code or Codex in the original project folder with that prompt. Use `--no-launch` to skip this.
+4. Shows the program and folder, then offers to open Claude Code or Codex there with that prompt. Use `--no-launch` to skip this. Chats restored from the vault open in your current folder.
+
+The prompt asks the new agent to confirm the next step with you before it changes anything. Old chats can quote web pages and files, so review what it proposes.
 
 The default target is Claude Code, or Codex when the chat came from Claude Code.
 

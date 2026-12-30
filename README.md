@@ -71,7 +71,7 @@ $ loquat handoff
 Which chat? [1] >
 ```
 
-Loquat writes the conversation to a file, then opens Claude Code or Codex in the same folder to carry on. It also prints a prompt you can paste into a desktop app. [What is carried over](docs/handoff.md#what-is-carried-over).
+Loquat writes the conversation to a file, then offers to open Claude Code or Codex in the same folder. The new agent recaps where things stopped and checks the next step with you. It also prints a prompt you can paste into a desktop app. [What is carried over](docs/handoff.md#what-is-carried-over).
 
 ## Everyday commands
 
