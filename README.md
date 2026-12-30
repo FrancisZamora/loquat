@@ -4,7 +4,7 @@
 
 # Loquat
 
-**Your AI history, yours to keep.**
+**Back up your AI chats. Pick up where you left off.**
 
 [![CI](https://github.com/FrancisZamora/loquat/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FrancisZamora/loquat/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/FrancisZamora/loquat)](https://github.com/FrancisZamora/loquat/releases/latest)
@@ -12,8 +12,9 @@
 
 </div>
 
-**Back up your AI chats to an encrypted vault on your computer, and pick up any of them in another agent.**
+Loquat saves your AI chats to an encrypted vault on your computer, so losing an account does not mean losing your history. When one agent runs out of usage, it hands the chat to another so you can keep going.
 
+- **Lost your account? Keep your chats.** Your backups stay on your computer, and you can search and read them any time.
 - **Out of usage? Keep going.** Move a chat between Codex, Claude and Antigravity with its messages and command history.
 - **Find the right chat.** See when each one ended, which folder it was in and the last thing you said.
 - **One vault for everything.** Claude Code, Codex, Antigravity, Pi and Copilot CLI, plus Claude and ChatGPT in Chrome.
