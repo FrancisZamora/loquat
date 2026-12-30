@@ -341,39 +341,6 @@ class HandoffTest(unittest.TestCase):
             dict(id="1", type="user", timestamp="2026-09-01T10:00:00Z", content="Sub"),
         )
 
-    def add_antigravity(self, name="antigravity-cli"):
-        base = f".gemini/{name}"
-        logs = f"{base}/brain/talk/.system_generated/logs"
-        ask = dict(
-            step_index=0,
-            type="USER_INPUT",
-            created_at="2026-06-01T10:00:00Z",
-            content="<USER_REQUEST>\nFix login\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x",
-        )
-        call = dict(
-            step_index=1,
-            type="PLANNER_RESPONSE",
-            created_at="2026-06-01T10:01:00Z",
-            thinking="unsaid thought",
-            content="Looking",
-            tool_calls=[dict(name="run_command", args=dict(CommandLine="ls"))],
-        )
-        done = dict(step_index=2, type="RUN_COMMAND", content="full output")
-        reply = dict(
-            step_index=3,
-            type="PLANNER_RESPONSE",
-            created_at="2026-06-01T10:02:00Z",
-            content="Login fixed",
-        )
-        self.log(f"{logs}/transcript_full.jsonl", done, call)
-        self.log(
-            f"{logs}/transcript.jsonl", ask, call, {**done, "content": "cut"}, reply
-        )
-        self.log(
-            f"{base}/history.jsonl",
-            dict(conversationId="talk", workspace=str(self.project)),
-        )
-
     def test_gemini_edits_and_rewinds_are_applied(self):
         self.add_gemini()
         out = self.cli("handoff", "latest", "--no-launch")
@@ -384,46 +351,14 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(text.count("> Gemini reply"), 2)
         self.assertIn("gemini output", self.written("activity.md"))
 
-    def test_antigravity_transcripts_are_joined(self):
-        self.add_antigravity()
-        out = self.cli("handoff", "--from", "antigravity", tty=False)
-        self.assertEqual(out.count("Login fixed"), 1)
-        self.assertIn("antigravity terminal", out)
-        self.assertIn("~/project", out)
-        self.cli("handoff", "latest", "--no-launch")
-        text = self.written()
-        self.assertIn("> Fix login", text)
-        self.assertNotIn("ADDITIONAL_METADATA", text)
-        self.assertNotIn("unsaid thought", text)
-        activity = self.written("activity.md")
-        self.assertIn("full output", activity)
-        self.assertNotIn("cut", activity)
-
-    def test_antigravity_is_backed_up_apart_from_gemini(self):
-        self.add_gemini()
-        self.add_antigravity("antigravity")
-        self.backup()
-        out = self.cli("chats", "--provider", "antigravity")
-        self.assertIn("1 saved chats", out)
-        self.assertIn("antigravity desktop", out)
-        self.assertIn("1 saved chats", self.cli("chats", "--provider", "gemini"))
-        self.cli("restore", self.home / "out", "--source", "antigravity")
-        self.assertEqual(
-            [p.name for p in (self.home / "out/.gemini").iterdir()], ["antigravity"]
-        )
-
     def test_every_source_reaches_every_target(self):
         self.add_gemini()
-        self.add_antigravity()
-        self.add_antigravity("antigravity-ide")
         words = dict(
             claude="Renaming",
             codex="Tests passed",
             gemini="Gemini reply",
-            antigravity="Login fixed",
         )
         programs = dict(claude="claude", codex="codex", gemini="gemini")
-        programs["antigravity"] = "agy"
         for source, expected in words.items():
             for target, (_, provider, command) in app.TARGETS.items():
                 with (
@@ -476,7 +411,6 @@ class HandoffTest(unittest.TestCase):
             query = parse_qs(urlsplit(link).query)
             self.assertEqual(query[text], [prompt])
             self.assertEqual(query[place], [str(Path("/a b/c&d"))])
-        self.assertIsNone(app.desktop_link("antigravity", prompt, Path("/a")))
 
     def test_menu_prefers_same_kind_of_app(self):
         apps = patch.object(app, "desktop_app", return_value="App")

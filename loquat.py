@@ -58,10 +58,6 @@ def sources(home, root, inbox_only=False):
         (".gemini/tmp", "**/chats/*.jsonl"),
         (".gemini/tmp", "**/checkpoints/*.json"),
         (".gemini", "history/**/*.jsonl"),
-        *(
-            (f".gemini/{name}/brain", "*/.system_generated/logs/transcript*.jsonl")
-            for name in ("antigravity", "antigravity-cli", "antigravity-ide")
-        ),
         (".pi/agent/sessions", "**/*.jsonl"),
         (".pi/agent", "AGENTS.md"),
         (".copilot/session-state", "**/events.jsonl"),
@@ -844,34 +840,14 @@ def messages(items):
 
 
 def provider_of(name):
-    """Name the provider of a vault path. Antigravity keeps its files in .gemini."""
+    """Name the provider of a vault path."""
     parts = Path(name).parts
-    if parts[0] == ".gemini" and len(parts) > 1 and parts[1].startswith("antigravity"):
-        return "antigravity"
     return parts[1] if parts[0] == "browser" else parts[0].lstrip(".")
 
 
-def clipped_copy(name):
-    """Return the fuller transcript that Antigravity keeps beside a clipped one."""
-    if provider_of(name) == "antigravity" and name.endswith("/transcript.jsonl"):
-        return name.removesuffix(".jsonl") + "_full.jsonl"
-    return None
-
-
-def whole_log(name, names, read):
-    """Read a log. Either Antigravity transcript can lack steps, so join both."""
-    data = read(name)
-    if provider_of(name) == "antigravity" and name.endswith("/transcript_full.jsonl"):
-        short = name.removesuffix("_full.jsonl") + ".jsonl"
-        if short in names:
-            data += b"\n" + read(short)
-    return data
-
-
 def replay(name, data):
-    """Rewrite Gemini CLI and Antigravity logs as plain messages with tool calls."""
-    antigravity = provider_of(name) == "antigravity"
-    if not antigravity and not name.startswith(".gemini/tmp/"):
+    """Rewrite Gemini CLI logs as plain messages with tool calls."""
+    if not name.startswith(".gemini/tmp/"):
         return data
     records = []
     for line in io.StringIO(data.decode("utf-8-sig", "replace")):
@@ -891,7 +867,7 @@ def replay(name, data):
         if not isinstance(whole, dict):
             return b""
         records = [{**whole, "messages": None}, {"$set": whole}]
-    steps = antigravity_steps(name, records) if antigravity else gemini_steps(records)
+    steps = gemini_steps(records)
     return "\n".join(json.dumps(step, ensure_ascii=False) for step in steps).encode()
 
 
@@ -995,64 +971,12 @@ def result_text(value):
     return shown(value)
 
 
-def antigravity_steps(name, records):
-    """Order Antigravity steps and join each tool result to the call before it."""
-    steps = {}
-    for number, record in enumerate(records):
-        # The fuller transcript comes first, so its copy of a step wins.
-        steps.setdefault(record.get("step_index", f"line {number}"), record)
-    if all(isinstance(key, int) for key in steps):
-        steps = dict(sorted(steps.items()))
-    terminal = Path(name).parts[1] == "antigravity-cli"
-    details = {"surface": "terminal" if terminal else "desktop"}
-    turns = []
-    waiting = []
-    for key, record in steps.items():
-        kind = record.get("type")
-        at = record.get("created_at")
-        text = record.get("content")
-        text = text if isinstance(text, str) else ""
-        if kind in ("CHECKPOINT", "CONVERSATION_HISTORY", "SYSTEM_MESSAGE"):
-            continue
-        details.pop("stopped", None)
-        if kind == "USER_INPUT":
-            request = re.search(r"(?s)<USER_REQUEST>(.*?)</USER_REQUEST>", text)
-            turns.append(("user", at, (request[1] if request else text).strip(), []))
-            waiting = []
-        elif kind == "PLANNER_RESPONSE":
-            calls = [
-                [f"{key}/{i}", call.get("name"), call.get("args"), ""]
-                for i, call in enumerate(record.get("tool_calls") or [])
-                if isinstance(call, dict)
-            ]
-            turns.append(("assistant", at, text, calls))
-            waiting = list(calls)
-        elif kind == "ERROR_MESSAGE":
-            details["stopped"] = text or shown(record.get("error") or "")
-        else:
-            output = "\n".join(filter(None, (text, shown(record.get("error") or ""))))
-            if output and waiting:
-                waiting.pop(0)[3] = output
-            elif output:
-                turns.append(("assistant", at, "", [[f"{key}", kind, "", output]]))
-    for turn in turns:
-        yield from agent_turn(*turn)
-    yield dict(type="loquat-details", details=details)
-
-
 def recorded_folder(path):
-    """Look up the project folder that Gemini CLI and Antigravity CLI log elsewhere."""
-    parts = path.parts
-    with contextlib.suppress(OSError, ValueError, AttributeError):
-        if "chats" in parts:
+    """Look up the project folder that Gemini CLI records beside its chats."""
+    if "chats" in path.parts:
+        with contextlib.suppress(OSError, ValueError):
             marker = path.parents[1] / ".project_root"
             return marker.read_text(encoding="utf8").strip()
-        if "brain" in parts:
-            base = path.parents[4]
-            for line in (base / "history.jsonl").open(encoding="utf8"):
-                entry = json.loads(line)
-                if entry.get("conversationId") == path.parents[2].name:
-                    return entry.get("workspace")
     return None
 
 
@@ -1313,7 +1237,7 @@ def schedule(root, action, inbox_only=False):
     print(f"Hourly routine loaded. Check {root}/routine.log and errors.log.")
 
 
-AGENTS = ("claude", "codex", "gemini", "antigravity", "pi", "copilot")
+AGENTS = ("claude", "codex", "gemini", "pi", "copilot")
 
 
 def request_scan(db, *, daily=False):
@@ -1488,10 +1412,6 @@ def saved_chats(db, sid=None, provider=None, query=None, keys=(), subagents=Fals
         path = Path(name)
         top = path.parts[0].lstrip(".")
         source = provider_of(name)
-        if clipped_copy(name) in files:
-            continue
-        if source == "antigravity":
-            top = source
         if source not in CHAT_SOURCES or (provider and provider not in (source, top)):
             continue
         if (
@@ -1513,7 +1433,7 @@ def saved_chats(db, sid=None, provider=None, query=None, keys=(), subagents=Fals
         for row in chat_rows(
             name,
             source,
-            whole_log(name, files, lambda n: b"".join(chunks(db, files[n]))),
+            b"".join(chunks(db, blocks)),
             sid,
             query,
             subagents or bool(keys),
@@ -1617,12 +1537,10 @@ def print_card(row, label, captured=None):
 def live_rows(provider=None, query=None, key=None, limit=10):
     """Read recent chats straight from local agent folders, without a backup."""
     files = []
-    found = dict(sources(HOME, DEFAULT))
-    for name, path in found.items():
+    for name, path in sources(HOME, DEFAULT):
         source = provider_of(name)
         if (
             source in AGENTS
-            and clipped_copy(name) not in found
             and provider in (None, source)
             and path.suffix in (".json", ".jsonl")
             and "subagents" not in path.parts
@@ -1644,7 +1562,7 @@ def live_rows(provider=None, query=None, key=None, limit=10):
             for row in chat_rows(
                 name,
                 source,
-                whole_log(name, found, lambda n: found[n].read_bytes()),
+                path.read_bytes(),
                 None,
                 query,
                 subagents=False,
@@ -1854,13 +1772,10 @@ TARGETS = {
     "codex": ("Codex in the terminal", "codex", "codex"),
     "codex-desktop": ("Codex desktop app", "codex", None),
     "gemini": ("Gemini CLI", "gemini", "gemini"),
-    "antigravity": ("Antigravity in the terminal", "antigravity", "agy"),
-    "antigravity-desktop": ("Antigravity desktop app", "antigravity", None),
 }
 MAC_APPS = {
     "claude": ("Claude.app",),
     "codex": ("ChatGPT.app", "Codex.app"),
-    "antigravity": ("Antigravity.app", "Antigravity IDE.app"),
 }
 
 
@@ -1899,19 +1814,15 @@ def desktop_link(provider, prompt, folder):
     base, text, place = {
         "claude": ("claude://code/new", "q", "folder"),
         "codex": ("codex://new", "prompt", "path"),
-    }.get(provider, (None, None, None))
-    if not base:
-        return None
+    }[provider]
     query = {text: prompt, place: str(folder)}
     return base + "?" + urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
 
 
 def open_desktop(app, link, folder):
     if sys.platform == "darwin":
-        command = ["/usr/bin/open", "-a", app, *([link] if link else [])]
+        command = ["/usr/bin/open", "-a", app, link]
         return subprocess.call(command) == 0
-    if not link:
-        return False
     if sys.platform == "win32":
         os.startfile(link)
         return True
@@ -2133,12 +2044,8 @@ def hand_off(root, args):
     if row[4] is None:
         name = info["file"]
         original = HOME / name
-        names = {
-            str(Path(name).with_name(p.name).as_posix())
-            for p in original.parent.iterdir()
-        }
-        data = whole_log(name, names, lambda n: (HOME / n).read_bytes())
-        if provider_of(name) in ("gemini", "antigravity"):
+        data = original.read_bytes()
+        if provider_of(name) == "gemini":
             data = replay(name, data)
         elif original.suffix != ".jsonl":
             data = b""
@@ -2178,18 +2085,15 @@ def hand_off(root, args):
         link = desktop_link(kind, prompt, cwd)
         if not open_desktop(program, link, cwd):
             print(f"Open {label} yourself and paste the prompt.")
-        elif link:
+        else:
             print(
                 "Confirm the folder if asked, then send the prompt that is filled in."
             )
-        else:
-            print(f"Open {where} in the app, then paste the prompt into a new chat.")
         return
     extra = {
         "claude": [prompt, "--add-dir", str(folder)],
         "codex": [prompt],
         "gemini": ["-i", prompt, "--include-directories", str(folder)],
-        "antigravity": ["-i", prompt, "--add-dir", str(folder)],
     }[kind]
     # Windows .cmd launchers would otherwise look for node in the project first.
     env = dict(os.environ, NoDefaultCurrentDirectoryInExePath="1")
