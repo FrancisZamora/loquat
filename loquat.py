@@ -58,6 +58,8 @@ def sources(home, root, inbox_only=False):
         (".gemini/tmp", "**/chats/*.jsonl"),
         (".gemini/tmp", "**/checkpoints/*.json"),
         (".gemini", "history/**/*.jsonl"),
+        (".grok/agent-host/projects", "*/agent-transcripts/**/*.jsonl"),
+        (".grok/sessions", "*/*/chat_history.jsonl"),
         (".pi/agent/sessions", "**/*.jsonl"),
         (".pi/agent", "AGENTS.md"),
         (".copilot/session-state", "**/events.jsonl"),
@@ -846,8 +848,9 @@ def provider_of(name):
 
 
 def replay(name, data):
-    """Rewrite Gemini CLI logs as plain messages with tool calls."""
-    if not name.startswith(".gemini/tmp/"):
+    """Rewrite Gemini CLI and Grok Build logs as plain messages with tool calls."""
+    grok = name.startswith(".grok/")
+    if not grok and not name.startswith(".gemini/tmp/"):
         return data
     records = []
     for line in io.StringIO(data.decode("utf-8-sig", "replace")):
@@ -867,7 +870,7 @@ def replay(name, data):
         if not isinstance(whole, dict):
             return b""
         records = [{**whole, "messages": None}, {"$set": whole}]
-    steps = gemini_steps(records)
+    steps = grok_steps(records) if grok else gemini_steps(records)
     return "\n".join(json.dumps(step, ensure_ascii=False) for step in steps).encode()
 
 
@@ -957,6 +960,91 @@ def gemini_steps(records):
                 )
             yield from agent_turn("assistant", at, text, calls)
     yield dict(type="loquat-details", details=details)
+
+
+def grok_steps(records):
+    """Read both Grok Build layouts: role and message rows, or typed rows before 2.0."""
+    turns = []
+    calls = {}
+    for number, record in enumerate(records):
+        message = record.get("message")
+        message = message if isinstance(message, dict) else record
+        kind = record.get("role") or record.get("type")
+        content = message.get("content")
+        parts = (
+            [x for x in content if isinstance(x, dict)]
+            if (isinstance(content, list))
+            else []
+        )
+        for part in parts:
+            if part.get("type") == "tool_result" and part.get("tool_use_id") in calls:
+                calls[part["tool_use_id"]][3] = result_text(part.get("content") or "")
+        if kind == "tool_result" and record.get("tool_call_id") in calls:
+            calls[record["tool_call_id"]][3] = result_text(content or "")
+        text = body(content)
+        if kind == "user":
+            if record.get("synthetic_reason") not in (None, "human"):
+                continue
+            asked = re.findall(r"(?s)<user_query>(.*?)</user_query>", text)
+            if asked:
+                text = "\n\n".join(x.strip() for x in asked)
+            elif text.lstrip().startswith(("<user_info>", "<system", "<rules>")):
+                continue
+            turns.append(("user", record, text, []))
+        elif kind == "assistant":
+            used = [
+                (part.get("id"), part.get("name"), part.get("input"))
+                for part in parts
+                if part.get("type") == "tool_use"
+            ] + [
+                (call.get("id"), call.get("name"), call.get("arguments"))
+                for call in record.get("tool_calls") or []
+                if isinstance(call, dict)
+            ]
+            made = [
+                [f"{number}/{i}", tool, value, ""]
+                for i, (_, tool, value) in enumerate(used)
+            ]
+            calls.update({key: call for (key, *_), call in zip(used, made) if key})
+            turns.append(("assistant", record, text, made))
+    for role, record, text, made in turns:
+        yield from agent_turn(role, moment(record), text, made)
+    yield dict(type="loquat-details", details=dict(surface="terminal"))
+
+
+def grok_sidecar(path):
+    """Read what Grok Build keeps beside a transcript: title, folder and last use."""
+    details = {}
+    meta = {}
+    old = path.name == "chat_history.jsonl"
+    with contextlib.suppress(OSError, ValueError):
+        file = (
+            path.with_name("summary.json")
+            if old
+            else path.parents[4] / "sessions" / path.stem / "meta.json"
+        )
+        loaded = json.loads(file.read_text(encoding="utf8"))
+        meta = loaded if isinstance(loaded, dict) else {}
+    if old:
+        info = meta.get("info")
+        details["cwd"] = info.get("cwd") if isinstance(info, dict) else None
+        details["title"] = meta.get("generated_title") or meta.get("session_summary")
+        at = moment(dict(timestamp=meta.get("updated_at")))
+        # A sub-agent's session looks like any other, but its parent lists it.
+        details["subagent"] = bool(
+            meta.get("hidden")
+            or next(path.parents[1].glob(f"*/subagents/{path.parent.name}"), None)
+        )
+    else:
+        places = meta.get("workspacePaths")
+        details["cwd"] = places[0] if isinstance(places, list) and places else None
+        details["title"] = meta.get("title")
+        at = moment(dict(timestamp=meta.get("updatedAtMs")))
+    if not at:
+        with contextlib.suppress(OSError):
+            at = moment(dict(timestamp=path.stat().st_mtime))
+    details["at"] = at
+    return details
 
 
 def result_text(value):
@@ -1237,7 +1325,7 @@ def schedule(root, action, inbox_only=False):
     print(f"Hourly routine loaded. Check {root}/routine.log and errors.log.")
 
 
-AGENTS = ("claude", "codex", "gemini", "pi", "copilot")
+AGENTS = ("claude", "codex", "gemini", "grok", "pi", "copilot")
 
 
 def request_scan(db, *, daily=False):
@@ -1307,7 +1395,7 @@ FAILURES = {
 
 
 CHAT_SOURCES = ("chatgpt", *AGENTS, "browser", "inbox")
-FOLDERS = (".claude", ".gemini", ".chatgpt", ".codex", ".pi", ".copilot")
+FOLDERS = (".claude", ".gemini", ".chatgpt", ".codex", ".grok", ".pi", ".copilot")
 
 
 def one_line(text):
@@ -1567,7 +1655,17 @@ def live_rows(provider=None, query=None, key=None, limit=10):
                 query,
                 subagents=False,
             ):
-                if not row[5].get("cwd"):
+                if source == "grok":
+                    extra = grok_sidecar(path)
+                    if extra.get("subagent"):
+                        continue
+                    row[5]["cwd"] = extra["cwd"]
+                    # The transcript has no times, so use the session's last one.
+                    if extra["at"] and not said(row):
+                        row[3][-1]["at"] = extra["at"]
+                    if isinstance(extra["title"], str) and extra["title"].strip():
+                        row = (*row[:2], one_line(extra["title"]), *row[3:])
+                elif not row[5].get("cwd"):
                     row[5]["cwd"] = recorded_folder(path)
                 title = titles.get(row[5].get("thread"))
                 if title:
@@ -1772,6 +1870,7 @@ TARGETS = {
     "codex": ("Codex in the terminal", "codex", "codex"),
     "codex-desktop": ("Codex desktop app", "codex", None),
     "gemini": ("Gemini CLI", "gemini", "gemini"),
+    "grok": ("Grok Build in the terminal", "grok", "grok"),
 }
 MAC_APPS = {
     "claude": ("Claude.app",),
@@ -2055,7 +2154,7 @@ def hand_off(root, args):
         name = info["file"]
         original = HOME / name
         data = original.read_bytes()
-        if provider_of(name) == "gemini":
+        if provider_of(name) in ("gemini", "grok"):
             data = replay(name, data)
         elif original.suffix != ".jsonl":
             data = b""
@@ -2103,6 +2202,7 @@ def hand_off(root, args):
     extra = {
         "claude": [prompt, "--add-dir", str(folder)],
         "codex": [prompt],
+        "grok": [prompt],
         "gemini": ["-i", prompt, "--include-directories", str(folder)],
     }[kind]
     # Windows .cmd launchers would otherwise look for node in the project first.
