@@ -12,18 +12,6 @@
 
 </div>
 
-```text
-   ▄▄▄▄▄    ▄█▀
-    ▀████▄ ██        ██                                   ██
-       ▀████▄        ██ ▄█▀▀▀█▄ ▄█▀▀▀██ ██   ██ ▄█▀▀▀██ ▀▀██▀▀
-      ▄███████▄      ██ ██   ██ ██   ██ ██   ██ ██   ██   ██
-     ███████████     ██ ▀█▄▄▄█▀ ▀█▄▄▄██ ▀█▄▄▄██ ▀█▄▄▄██   ▀█▄▄
-    █████████████                    ██
-    █████████████
-     ▀█████████▀     Your AI history, yours to keep.
-       ▀▀███▀▀       v0.8.2
-```
-
 **Back up your AI chats to an encrypted vault on your computer, and pick up any of them in another agent.**
 
 - **Out of usage? Keep going.** Move a chat between Codex, Claude and Antigravity with its messages and command history.
