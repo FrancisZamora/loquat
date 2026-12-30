@@ -1723,7 +1723,9 @@ def hand_off(root, args):
     print(f"{LAUNCH[target]}: {clean_note(program)}\nFolder: {clean_note(str(cwd))}")
     if input("Open it there? [Y/n] > ").strip().lower() in ("", "y", "yes"):
         extra = ["--add-dir", str(folder)] if target == "claude" else []
-        subprocess.call([program, prompt, *extra], cwd=cwd)
+        # Windows .cmd launchers would otherwise look for node in the project first.
+        env = dict(os.environ, NoDefaultCurrentDirectoryInExePath="1")
+        subprocess.call([program, prompt, *extra], cwd=cwd, env=env)
 
 
 def chat_versions(db, key, sid):

@@ -202,6 +202,8 @@ class HandoffTest(unittest.TestCase):
             which.assert_called_with("codex")
             self.assertEqual(call.call_args.kwargs["cwd"], self.project)
             self.assertIn("HANDOFF.md", call.call_args.args[0][1])
+            env = call.call_args.kwargs["env"]
+            self.assertEqual(env["NoDefaultCurrentDirectoryInExePath"], "1")
             call.reset_mock()
             self.cli("handoff", "latest", answers=["n"])
             call.assert_not_called()
