@@ -80,6 +80,8 @@ Loquat writes the conversation to a file, then offers to open Claude Code or Cod
 | `loquat run` | Open the live dashboard and keep backing up |
 | `loquat chats --search "database design"` | Search titles and messages |
 | `loquat chat ID` | Read a transcript |
+| `loquat handoff` | Pick a recent chat and continue it in another agent |
+| `loquat handoff latest --to claude` | Continue your newest chat in Claude Code |
 | `loquat memories` | Browse saved memories |
 | `loquat migrate` | Package chats and memories as a ZIP |
 | `loquat schedule install` | Back up every hour on macOS or Windows |
