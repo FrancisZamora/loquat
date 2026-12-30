@@ -19,7 +19,7 @@ Desktop apps need Loquat 0.7.0 or later. Antigravity needs 0.8.0 or later.
 | Claude Desktop | `claude-desktop` | New Code session with the prompt filled in. Confirm the folder, then send |
 | Codex in the terminal | `codex` | Starts with the prompt |
 | Codex desktop app | `codex-desktop` | New chat with the prompt filled in. Send it |
-| Antigravity in the terminal | `antigravity` | Starts with the prompt |
+| Antigravity CLI | `antigravity` | Starts with the prompt |
 | Antigravity desktop app | `antigravity-desktop` | New conversation with the prompt filled in. Choose the project, then send it |
 
 Chats from the terminal and desktop versions of Claude Code, Codex and Antigravity can all be continued in any of these. In Claude Desktop, this means sessions in the Code tab.

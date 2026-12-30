@@ -1899,7 +1899,7 @@ TARGETS = {
     "claude-desktop": ("Claude Desktop", "claude", None),
     "codex": ("Codex in the terminal", "codex", "codex"),
     "codex-desktop": ("Codex desktop app", "codex", None),
-    "antigravity": ("Antigravity in the terminal", "antigravity", "agy"),
+    "antigravity": ("Antigravity CLI", "antigravity", "agy"),
     "antigravity-desktop": ("Antigravity desktop app", "antigravity", None),
 }
 MAC_APPS = {
